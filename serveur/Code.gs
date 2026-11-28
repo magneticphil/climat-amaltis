@@ -568,7 +568,7 @@ function lireOnglet_(nom) {
 
 function reglagesActifs_(salle) {
   return lireOnglet_('Réglages').filter(function (r) { return r['Statut'] !== 'annulé' && (!salle || r['Salle'] === salle); })
-    .map(function (r) { r['Date effective'] = String(r['Date effective']).slice(0, 10); return r; })
+    .map(function (r) { r['Date effective'] = String(r['Date effective']).slice(0, 10); r['Heure'] = heureTxt_(r['Heure']); return r; })
     .sort(function (a, b) { var x = a['Date effective'] + ' ' + a['Heure'], y = b['Date effective'] + ' ' + b['Heure']; return x < y ? -1 : x > y ? 1 : (a['Horodatage'] < b['Horodatage'] ? -1 : 1); });
 }
 
@@ -720,6 +720,9 @@ function suivi_(salle, r, plan, cal, regs, rappels, taches, today) {
   ch.du = dernier && !dernier.fait ? dernier : null;
   return ch;
 }
+
+/** Heure d'une cellule (« 15:12 », ou date-heure 1899-12-30 15:12 quand la feuille l'a convertie) → « HH:mm ». */
+function heureTxt_(v) { var m = String(v == null ? '' : v).match(/(\d{1,2}):(\d{2})(?::\d{2})?\s*$/); return m ? ('0' + m[1]).slice(-2) + ':' + m[2] : String(v || ''); }
 
 function resumeReglage_(x) {
   return { id: x['ID'], date: x['Date effective'], heure: x['Heure'], semaine: x['Semaine'], round: x['Round'], val: regVal_(x),
