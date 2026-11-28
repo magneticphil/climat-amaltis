@@ -803,6 +803,15 @@ function syncCalendrier_(salles, force, simuler) {
       if (chg) { l.row[I['Modifié par']] = 'app Climat'; l.row[I['Modifié le']] = now; modifiees[l.i] = l; }
       return chg;
     };
+    // Cycle annulé au calendrier (onglet renommé ou retiré du registre) : ses tâches Climat « à faire » sont annulées
+    var annules = cyc.slice(1).filter(function (c) { return c[hc.indexOf('Statut')] === 'annulé'; }).map(function (c) { return String(c[hc.indexOf('ID')]); });
+    lignes.forEach(function (l) {
+      var cy = String(l.row[I['Cycle']] || ''), salle = String(l.row[I['Salle']]);
+      if (!cy || annules.indexOf(cy) < 0 || String(l.row[I['Règle']]) !== 'CLIM' || String(l.row[I['Statut']]) !== 'à faire') return;
+      if ((salles || CFG.SALLES).indexOf(salle) < 0) return;
+      set(l, { 'Statut': 'annulée', 'Motif': 'round annulé ou retiré du registre (app Climat)' });
+      jr.push([salle, String(l.row[I['Titre']]), 'annulée (cycle annulé)']);
+    });
     (salles || CFG.SALLES).forEach(function (salle) {
       if (salle === CFG.SALLE_MERES) return;
       var reg = lireRegistre_(salle, false);
