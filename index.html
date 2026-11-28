@@ -194,7 +194,8 @@ const CH = {
   rampe:{ nom: 'Rampe',   u: 'h',   pas: 0.5, min: 0,   max: 3,    tol: 0.25 }
 };
 const ORDRE = ['tj', 'tn', 'hrj', 'hrn', 'co2', 'rampe'];
-const S = { code: null, acc: null, salle: null, det: {}, tab: 'reglage', draft: null, file: [], sel: null, ed: null, portee: 'une', desc: null };
+const SEMS = ['Veg 1', 'Veg 2', 'Flo 1', 'Flo 2', 'Flo 3', 'Flo 4', 'Flo 5', 'Flo 6', 'Flo 7', 'Flo 8', 'Flo 9', 'Flo 10'];
+const S = { adopt: null, code: null, acc: null, salle: null, det: {}, tab: 'reglage', draft: null, file: [], sel: null, ed: null, portee: 'une', desc: null };
 
 function store(k, v) { try { v == null ? localStorage.removeItem(k) : localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} }
 function load(k) { try { return JSON.parse(localStorage.getItem(k)); } catch (e) { return null; } }
@@ -259,6 +260,7 @@ async function charger(force) {
   /* les positions des cadrans sont conservées après un enregistrement ou une actualisation */
   rendre();
   prechargerDetails();
+  api('sync', {}, true).catch(() => {}); // le serveur limite à une synchro du calendrier par 15 min
 }
 let prechargement = false;
 async function prechargerDetails() {
@@ -305,7 +307,8 @@ function bannieres(s) {
   if (s.erreur) h += `<div class="banner bad">Registre illisible : ${esc(s.erreur)}</div>`;
   if (s.rappel) {
     const e = s.rappel, mods = (e.modifs || []).filter(m => m.de != null || m.a != null).map(m => m.champ + ' ' + f1(m.de) + ' → ' + f1(m.a)).join(' · ');
-    h += `<div class="banner bad"><b>${e.rattrapage ? 'Rattrapage de descente' : 'Changement de consigne'} — ${esc(e.semaine)}</b>${e.retard > 0 ? ' · non réglé depuis ' + e.retard + ' j' : ' · aujourd\'hui'}${mods ? '<br>' + esc(mods) : ''}</div>`;
+    h += `<div class="banner bad"><b>${e.rattrapage ? 'Rattrapage de descente' : 'Changement de consigne'} — ${esc(e.semaine)}</b>${e.retard > 0 ? ' · à faire depuis le ' + fC(e.conseillee) : ' · aujourd\'hui'}${mods ? '<br>' + esc(mods) : ''}
+      ${S.tab === 'reglage' ? `<div class="btns" style="margin-top:8px"><button class="btn small" id="b_rap_app">Appliquer la nouvelle consigne</button>${e.rattrapage ? '' : '<button class="btn small" id="b_rap_ok">Déjà réglé au panneau</button>'}</div>` : ''}</div>`;
   } else if (s.prochain) {
     h += `<div class="banner info">Prochain changement : <b>${esc(s.prochain.semaine)}</b> le ${fD(s.prochain.conseillee)}</div>`;
   }
@@ -313,7 +316,6 @@ function bannieres(s) {
     const n = s.planProchaine;
     h += `<div class="banner warn"><b>Plan de rattrapage actif</b> (FLO ${esc(s.plan.ancienFlo)} → ${esc(s.plan.flo)} j)${n ? ' · prochaine étape ' + fD(n.date) + ' : T ' + f1(n.val.tj) + '/' + f1(n.val.tn) + ' · HR ' + f1(n.val.hrj) + '/' + f1(n.val.hrn) : ' · dernière étape atteinte'}</div>`;
   }
-  (s.ecartsCalendrier || []).forEach(x => { h += `<div class="banner warn">Calendrier : « ${esc(x.titre)} » prévue le ${fC(x.calendrier)}, plan : ${fC(x.plan)}</div>`; });
   return h;
 }
 
@@ -338,11 +340,12 @@ function vueReglage() {
   const prop = s.propose || {}, cib = s.cible || {}, last = s.dernierReglage && s.dernierReglage.val;
   const mes = s.derniereMesure ? s.derniereMesure.m : null;
   if (!S.draft) {
-    // Par défaut : le dernier réglage inscrit (ce qui est au panneau), sauf si un changement de consigne est dû.
-    const base = (s.dernierReglage && s.dernierReglage.val && !s.rappel) ? s.dernierReglage.val : prop;
+    // Par défaut : le dernier réglage inscrit, tel quel (c'est ce qui est au panneau). La nouvelle consigne
+    // n'est appliquée aux cadrans que sur demande (bouton « Appliquer la nouvelle consigne »).
+    const base = (s.dernierReglage && s.dernierReglage.val) ? s.dernierReglage.val : prop;
     S.draft = {}; ORDRE.forEach(k => S.draft[k] = base[k] != null ? base[k] : prop[k]);
   }
-  let h = situation(s) + bannieres(s);
+  let h = situation(s) + bannieres(s) + blocAdopter(s);
   if (!s.cible) { $('vue').innerHTML = h + '<div class="panel"><div class="empty">Aucune cible aujourd\'hui pour cette salle.</div></div>'; return; }
   const viaPlan = s.plan && s.attendu && ORDRE.some(k => prop[k] !== s.attendu[k]);
   h += `<div class="panel"><div class="sit"><span class="label">Réglage du panneau</span><span class="label">${viaPlan ? 'proposé : plan de rattrapage' : 'proposé : cible, T jour ' + f1(S.acc.offsets.jour) + ' °C'}</span></div><div class="gauges">`;
@@ -354,7 +357,6 @@ function vueReglage() {
       <div class="row2"><div class="field"><span class="label">Date</span><input type="date" id="r_date" value="${today()}"></div><div class="field"><span class="label">Heure</span><input type="time" id="r_heure" value="${hNow()}"></div></div>
       <div class="field" style="margin-top:10px"><span class="label">Note</span><textarea id="r_note" placeholder="Descente commencée, consigne maintenue volontairement…"></textarea></div>
     </details>
-    ${(s.tachesCalendrier || []).length ? `<label class="check"><input type="checkbox" id="r_cal" checked> Cocher « ${esc(s.tachesCalendrier[0].titre)} » au calendrier</label>` : ''}
     <button class="btn primary" id="b_ok">Enregistrer le réglage</button>
     <div class="muted" style="font-size:.82rem">${last ? 'Dernier réglage : ' + fD(s.dernierReglage.date) + ' ' + esc(s.dernierReglage.heure || '') + ' — T ' + f1(last.tj) + '/' + f1(last.tn) + ' °C · HR ' + f1(last.hrj) + '/' + f1(last.hrn) + ' % · CO₂ ' + f1(last.co2) : 'Aucun réglage inscrit pour cette salle.'}${s.derniereMesure ? '<br>Mesures Inkbird lues dans le registre (jour : ' + fC((s.derniereMesure.dates || {}).tj || s.derniereMesure.date) + ', nuit : ' + fC((s.derniereMesure.dates || {}).tn || s.derniereMesure.date) + ')' : '<br>Aucune mesure Inkbird dans le registre de ce round.'}</div>
   </div>`;
@@ -364,6 +366,38 @@ function vueReglage() {
   $('b_prec').onclick = () => { if (last) { S.draft = Object.assign({}, last); ORDRE.forEach(k => majCarte(s, k)); verifier(s); } };
   verifier(s);
   $('b_ok').onclick = () => enregistrer(s);
+  if ($('b_rap_app')) $('b_rap_app').onclick = () => { S.draft = Object.assign({}, prop); ORDRE.forEach(k => majCarte(s, k)); verifier(s); toast('Nouvelle consigne appliquée aux cadrans : vérifiez, puis enregistrez.'); };
+  if ($('b_rap_ok')) $('b_rap_ok').onclick = async () => {
+    if (!confirm('Confirmer que ' + s.rappel.semaine + ' est déjà réglée au panneau, sans nouvelle saisie ?')) return;
+    try { await api('rappel', { salle: s.salle, round: s.rappel.round, semaine: s.rappel.semaine, date: s.rappel.conseillee, action: 'fait', note: 'déjà réglé (app Climat)' }); toast('Changement confirmé · calendrier à jour'); await charger(); }
+    catch (e) { toast(e.message); }
+  };
+  if ($('b_ad1')) $('b_ad1').onclick = () => adopter(s, false);
+  if ($('b_ad2')) $('b_ad2').onclick = () => adopter(s, true);
+  if ($('b_ad0')) $('b_ad0').onclick = () => { S.adopt = null; vueReglage(); };
+}
+/* Après un réglage différent de la cible : proposer d'aligner la cible de la semaine sur ce qui est au panneau. */
+function ecartsCible(s, val) {
+  const c = s.cible || {}, off = S.acc.offsets, out = {};
+  if (s.plan) return out;
+  const vise = { tj: val.tj != null ? r1(val.tj - off.jour) : null, tn: val.tn != null ? r1(val.tn - off.nuit) : null, hrj: val.hrj, hrn: val.hrn, co2: val.co2, rampe: val.rampe };
+  ORDRE.forEach(k => { if (vise[k] != null && c[k] != null && Math.abs(vise[k] - c[k]) > CH[k].tol) out[k] = vise[k]; });
+  return out;
+}
+function blocAdopter(s) {
+  const A = S.adopt; if (!A || A.salle !== s.salle || !Object.keys(A.vals).length) return '';
+  const c = s.cible || {}, l = Object.keys(A.vals).map(k => CH[k].nom + ' ' + f1(c[k]) + ' → ' + f1(A.vals[k])).join(' · ');
+  return `<div class="banner info"><b>Mettre la cible de ${esc(A.semaine)} à jour ?</b><br>Votre réglage diffère de la cible : ${esc(l)}${A.vals.tj != null || A.vals.tn != null ? ' (T cible = T panneau − décalage thermostat)' : ''}.
+    <div class="btns" style="margin-top:8px"><button class="btn small" id="b_ad1">${esc(A.semaine)} seulement</button><button class="btn small" id="b_ad2">${esc(A.semaine)} et suivantes</button><button class="btn small" id="b_ad0">Non</button></div></div>`;
+}
+async function adopter(s, suite) {
+  const A = S.adopt, c = s.cible || {};
+  const i = SEMS.indexOf(A.semaine), sem = [A.semaine].concat(suite ? SEMS.slice(i + 1) : []);
+  const p = { salle: s.salle, semaines: sem, motif: 'cible alignée sur le réglage du panneau', valeurs: {} };
+  if (suite) { p.mode = 'decaler'; Object.keys(A.vals).forEach(k => p.valeurs[k] = r1(A.vals[k] - c[k])); }
+  else Object.keys(A.vals).forEach(k => p.valeurs[k] = A.vals[k]);
+  try { const r = await api('cible', p); S.adopt = null; S.det[s.salle] = null; toast(r.modifs.length + ' cible(s) mise(s) à jour' + (r.dansApp ? ' (gardées dans l\'app)' : ' au registre') + ' · calendrier à jour'); await charger(); }
+  catch (e) { toast(e.message); }
 }
 function carte(s, k) {
   const c = CH[k], prop = s.propose || {}, cib = s.cible || {}, mes = s.derniereMesure ? s.derniereMesure.m : null;
@@ -405,13 +439,18 @@ function verifier(s) {
 }
 async function enregistrer(s) {
   const p = Object.assign({ salle: s.salle, date: ($('r_date') && $('r_date').value) || today(), heure: ($('r_heure') && $('r_heure').value) || hNow(),
-    note: ($('r_note') && $('r_note').value.trim()) || '', cocherCalendrier: !!($('r_cal') && $('r_cal').checked) }, S.draft);
+    note: ($('r_note') && $('r_note').value.trim()) || '' }, S.draft);
   $('b_ok').disabled = true;
   try {
     const r = await api('reglage', p);
     const reg = r.registre && r.registre.ok ? 'inscrit au registre (' + r.registre.onglet + ')' : 'gardé dans l\'app' + (r.registre && r.registre.motif ? ' — ' + r.registre.motif : '');
-    toast((r.conformite.ok === false ? 'Enregistré avec écart · ' : 'Réglage ') + reg + (r.tache && r.tache.titre ? ' · calendrier coché' : ''));
-    S.det[s.salle] = null; charger().catch(() => {});
+    const cal = r.calendrier && !r.calendrier.erreur ? ' · calendrier à jour' : r.calendrier && r.calendrier.erreur ? ' · calendrier : ' + r.calendrier.erreur : '';
+    toast('Réglage enregistré · ' + reg + cal);
+    // Le réglage enregistré devient immédiatement « ce qui est au panneau » (les cadrans ne bougent pas)
+    s.dernierReglage = r.reglage; S.draft = Object.assign({}, r.reglage.val);
+    const ec = p.date === today() ? ecartsCible(s, r.reglage.val) : {};
+    S.adopt = Object.keys(ec).length ? { salle: s.salle, semaine: s.situation.semaine, vals: ec } : null;
+    S.det[s.salle] = null; $('b_ok').disabled = false; vueReglage(); charger().catch(() => {});
   } catch (e) {
     if (e.serveur) { toast(e.message); $('b_ok').disabled = false; return; }
     enFile('reglage', p); toast('Pas de réseau : réglage gardé, envoi automatique au retour du réseau.'); $('b_ok').disabled = false;
@@ -426,7 +465,8 @@ async function vueCibles() {
   if (S.tab !== 'cibles' || d.salle !== S.salle) return;
   const L = d.semaines || [];
   let h = situation(s);
-  if (!d.editable) h += `<div class="banner info">${s.situation && s.situation.continu ? 'Salle des mères : cible Veg 1 du Plan VPD, en lecture seule.' : 'Ce registre n\'a pas encore de tableau de consignes (format GACP au prochain round) : cibles du Plan VPD ' + esc(S.acc.plan.version) + ', en lecture seule.'}</div>`;
+  if (!d.editable) h += `<div class="banner info">Salle des mères : cible Veg 1 du Plan VPD, en lecture seule.</div>`;
+  else if (!d.gacp) h += `<div class="banner info">Registre sans tableau de consignes : cibles du Plan VPD ${esc(S.acc.plan.version)}, ajustables ici. Les ajustements sont gardés dans l'app (onglet « Cibles ajustées ») et dictent le calendrier.</div>`;
   h += `<div class="panel"><div class="sit"><span class="label">Cibles par semaine${d.ongletAffiche ? ' — ' + esc(d.ongletAffiche) : ''}</span><span class="label">${d.editable ? 'touchez une semaine' : ''}</span></div>
     <div style="overflow-x:auto"><table class="wk"><thead><tr><th>Sem.</th><th>T j</th><th>HR j</th><th>T n</th><th>HR n</th><th>CO₂</th><th>VPD</th></tr></thead><tbody>`;
   L.forEach(w => {
@@ -458,7 +498,7 @@ function editeur(w, L) {
       <button data-p="suite" aria-pressed="${S.portee === 'suite'}" ${suiv.length ? '' : 'disabled'}>${esc(w.semaine)} et suivantes</button></div>
       ${S.portee === 'suite' ? `<span class="muted" style="font-size:.8rem">Le même écart est ajouté à : ${esc(suiv.join(', '))}.</span>` : ''}</div>
     <div class="field"><span class="label">Motif (facultatif)</span><input type="text" id="c_motif" placeholder="Ex. botrytis : HR plus basse"></div>
-    <div class="btns"><button class="btn" id="c_annul">Annuler</button><button class="btn primary" id="c_ok" style="flex:2">Écrire dans le registre</button></div></div>`;
+    <div class="btns"><button class="btn" id="c_annul">Annuler</button><button class="btn primary" id="c_ok" style="flex:2">${S.det[S.salle] && S.det[S.salle].gacp === false ? 'Enregistrer la cible' : 'Écrire dans le registre'}</button></div></div>`;
   return h;
 }
 function majEditeur() {
@@ -490,7 +530,7 @@ function brancherEditeur(L) {
     $('c_ok').disabled = true;
     try {
       const r = await api('cible', p);
-      toast(r.modifs.length + ' valeur(s) écrite(s) au registre' + (r.figes ? ' · jours passés figés' : ''));
+      toast(r.modifs.length + ' valeur(s) ' + (r.dansApp ? 'enregistrée(s) dans l\'app' : 'écrite(s) au registre') + (r.figes ? ' · jours passés figés' : '') + ' · calendrier à jour');
       S.sel = null; S.ed = null; S.det[S.salle] = null; await charger();
     } catch (e) { toast(e.message); $('c_ok').disabled = false; }
   };

@@ -135,7 +135,8 @@ function doPost(e) {
       cible: function () { return modifierCible_(p); },
       descenteApercu: function () { return descente_(p, false); },
       descente: function () { return descente_(p, true); },
-      historique: function () { return historique_(p.salle); }
+      historique: function () { return historique_(p.salle); },
+      sync: function () { return { calendrier: syncCalendrier_(p.salle ? [p.salle] : null, !!p.force, !!p.simuler) }; }
     };
     if (!actions[a]) return json_({ ok: false, erreur: 'Action inconnue : ' + a });
     var out = actions[a]();
@@ -184,10 +185,18 @@ function dateCellule_(v, tz) {
 
 /** Jour ouvrable conseillé : samedi → vendredi, dimanche → lundi (règle du calendrier). */
 function dateConseillee_(iso) {
-  var j = jourSemaine_(iso);
-  if (j === 6) return plusJours_(iso, -1);
-  if (j === 0) return plusJours_(iso, 1);
-  return iso;
+  var j = jourSemaine_(iso), pas = j === 0 ? 1 : -1, d = iso;
+  if (j === 6 || j === 0) d = plusJours_(iso, pas);
+  // Jour férié (onglet « Fériés » du calendrier) : jour ouvrable précédent (ou suivant, pour un dimanche)
+  var fer = feries_();
+  for (var n = 0; n < 6 && (fer.indexOf(d) >= 0 || jourSemaine_(d) === 0 || jourSemaine_(d) === 6); n++) d = plusJours_(d, pas);
+  return d;
+}
+var FERIES_ = null;
+function feries_() {
+  if (FERIES_) return FERIES_;
+  try { FERIES_ = paramsCalendrier_().feries || []; } catch (e) { FERIES_ = []; }
+  return FERIES_;
 }
 
 function num_(v) {
@@ -236,9 +245,35 @@ function semaineDuJour_(veg, flo, jour) {
   return res;
 }
 
+/** Début (réel et conseillé) de chaque semaine d'un round. */
+function debutsSemaines_(round) {
+  var out = [], prev = null, total = round.veg + round.flo;
+  for (var j = 1; j <= total; j++) {
+    var s = semaineDuJour_(round.veg, round.flo, j).label;
+    if (s === prev) continue;
+    var iso = plusJours_(round.start, j - 1);
+    out.push({ semaine: s, date: iso, conseillee: dateConseillee_(iso), jour: j });
+    prev = s;
+  }
+  return out;
+}
+
+/**
+ * Semaine de CONSIGNE d'un jour : la consigne change le jour conseillé (samedi → vendredi,
+ * dimanche → lundi). Le vendredi d'un changement du samedi, la cible affichée est donc déjà la nouvelle.
+ */
+function semaineConsigne_(round, iso) {
+  var j = ecartJours_(round.start, iso) + 1;
+  var s = semaineDuJour_(round.veg, round.flo, j);
+  if (!s) return null;
+  var lab = null;
+  debutsSemaines_(round).forEach(function (e) { if (e.conseillee <= iso) lab = e.semaine; });
+  return { label: lab || s.label, phase: s.phase, jourPhase: s.jourPhase, reelle: s.label };
+}
+
 // ───────────────────────────── Paramètres du calendrier ─────────────────────────────
 function paramsCalendrier_() {
-  var c = CacheService.getScriptCache(), k = 'calp';
+  var c = CacheService.getScriptCache(), k = 'calp2';
   var hit = c.get(k); if (hit) return JSON.parse(hit);
   var out = { offJour: -1, offNuit: 0, registres: {} };
   try {
@@ -249,6 +284,8 @@ function paramsCalendrier_() {
       if (/décalage thermostat jour/i.test(nom) && num_(r[1]) !== null) out.offJour = num_(r[1]);
       if (/décalage thermostat nuit/i.test(nom) && num_(r[1]) !== null) out.offNuit = num_(r[1]);
     });
+    out.feries = [];
+    try { cal.getSheetByName('Fériés').getDataRange().getValues().slice(1).forEach(function (r) { var d = dateCellule_(r[0]); if (d) out.feries.push(d); }); } catch (e) {}
     var reg = cal.getSheetByName('Registres').getDataRange().getValues();
     reg.slice(1).forEach(function (r) { if (r[0] && r[1] && String(r[2]).toLowerCase() !== 'non') out.registres[String(r[0]).trim()] = String(r[1]).trim(); });
   } catch (e) { out.erreur = String(e.message || e); }
@@ -395,6 +432,10 @@ function lireRegistre_(salle, force) {
     }).filter(function (t) { return t.start && t.veg !== null && t.flo !== null; });
     tabs.sort(function (a, b) { return a.start < b.start ? -1 : 1; });
     tabs.slice(-2).forEach(function (t) { out.rounds.push(lireRound_(t, tz)); });
+    if (out.rounds.some(function (r) { return !r.table; })) {
+      var sur = lireSurcharges_(salle);
+      out.rounds.forEach(function (r) { if (!r.table) r.surcharge = sur[r.onglet] || null; });
+    }
   } catch (e) { out.erreur = String(e.message || e); }
   c.put(k, JSON.stringify(out), CFG.CACHE_S);
   return out;
@@ -436,12 +477,28 @@ function lireRound_(t, tz) {
   return r;
 }
 
+var SURCH_HEAD = ['ID', 'Horodatage', 'Salle', 'Round', 'Onglet', 'Semaine', 'Champ', 'Valeur', 'Ancienne valeur', 'Motif', 'Par'];
+/** Cibles ajustées dans l'app pour les registres sans tableau : { onglet: { semaine: { tj: 27, … } } } (dernière valeur). */
+function lireSurcharges_(salle) {
+  var out = {}, sh = ss_().getSheetByName('Cibles ajustées');
+  if (!sh || sh.getLastRow() < 2) return out;
+  sh.getRange(2, 1, sh.getLastRow() - 1, SURCH_HEAD.length).getValues().forEach(function (r) {
+    if (r[2] !== salle || num_(r[7]) === null) return;
+    var o = out[String(r[4])] = out[String(r[4])] || {};
+    (o[String(r[5])] = o[String(r[5])] || {})[String(r[6])] = num_(r[7]);
+  });
+  return out;
+}
+
 // ───────────────────────────── Cibles ─────────────────────────────
 function cible_(round, semaine, plan) {
   var p = plan.semaines[semaine] || null;
   var t = round && round.table && round.table[semaine];
-  var src = t ? 'Registre (' + round.onglet + ')' : 'Plan VPD ' + plan.version;
+  // Registre sans tableau de consignes : cibles du Plan VPD, ajustées dans l'app (onglet « Cibles ajustées »)
+  var sur = !t && round && round.surcharge && round.surcharge[semaine];
+  var src = t ? 'Registre (' + round.onglet + ')' : sur ? 'Plan VPD ' + plan.version + ' ajusté (app Climat)' : 'Plan VPD ' + plan.version;
   var base = t || p;
+  if (sur && p) { base = JSON.parse(JSON.stringify(p)); Object.keys(sur).forEach(function (k) { base[k] = sur[k]; }); t = base; }
   if (!base) return null;
   var c = { semaine: semaine, phase: base.phase, tj: base.tj, hrj: base.hrj, tn: base.tn, hrn: base.hrn, co2: base.co2, rampe: base.rampe,
     vpdMin: base.vpdMin, vpdMax: base.vpdMax, hrnMax: base.hrnMax, source: src, divergences: [] };
@@ -473,7 +530,7 @@ function situation_(reg, iso, plan) {
   for (var i = reg.rounds.length - 1; i >= 0; i--) if (reg.rounds[i].start <= iso) { r = reg.rounds[i]; break; }
   if (!r) return { vide: true, motif: 'Aucun round en cours' };
   var jour = ecartJours_(r.start, iso) + 1;
-  var s = semaineDuJour_(r.veg, r.flo, jour);
+  var s = semaineConsigne_(r, iso);
   if (!s) return { vide: true, motif: 'Salle vide depuis la récolte du ' + r.recolte, roundObj: r, onglet: r.onglet, round: r.round };
   return { roundObj: r, round: r.round, onglet: r.onglet, phase: s.phase, semaine: s.label, jour: jour, jourPhase: s.jourPhase, vide: false };
 }
@@ -570,7 +627,7 @@ function diagnostic_(c, att, reg, mes) {
 // ───────────────────────────── Écran d'accueil ─────────────────────────────
 function accueil_(force) {
   var plan = majPlan_(false), cal = paramsCalendrier_(), today = aujourdhui_();
-  if (force) { CacheService.getScriptCache().removeAll(CFG.SALLES.map(function (s) { return 'reg:' + s; }).concat(['calp', 'tachesClimat'], CFG.SALLES.map(function (s) { return 'rap:' + s; }))); cal = paramsCalendrier_(); }
+  if (force) { CacheService.getScriptCache().removeAll(CFG.SALLES.map(function (s) { return 'reg:' + s; }).concat(['calp2', 'tachesClimat', 'syncCal'], CFG.SALLES.map(function (s) { return 'rap:' + s; }))); cal = paramsCalendrier_(); }
   var reglages = reglagesActifs_(null), rappels = lireOnglet_('Rappels'), taches = tachesClimat_();
   var salles = CFG.SALLES.map(function (s) { return resumeSalle_(s, lireRegistre_(s, force), plan, cal, today, reglages, rappels, taches); });
   return { aujourdhui: today, plan: { version: plan.version, nom: plan.nom, lu: plan.lu, avertissement: plan.avertissement || null },
@@ -595,17 +652,12 @@ function resumeSalle_(salle, reg, plan, cal, today, reglagesTous, rappels, tache
   }
   // Rappels
   if (r && !sit.continu) {
-    var ch = changements_(r, plan);
-    var conf = function (e) { return regs.some(function (x) { return x['Round'] == r.round && SEMAINES.indexOf(x['Semaine']) >= SEMAINES.indexOf(e.semaine) && x['Date effective'] >= plusJours_(e.conseillee, -3); }) ||
-      rappels.some(function (x) { return x['Salle'] === salle && x['Round'] == r.round && x['Semaine'] === e.semaine; }); };
-    var passes = ch.filter(function (e) { return e.conseillee <= today && !e.sansChangement; });
-    var enAttente = passes.length ? passes[passes.length - 1] : null;
-    if (enAttente && !conf(enAttente)) {
-      enAttente.retard = ecartJours_(enAttente.conseillee, today);
-      o.rappel = enAttente;
+    var ch = suivi_(salle, r, plan, cal, regs, rappels, taches, today);
+    if (ch.du) {
+      o.rappel = { semaine: ch.du.semaine, date: ch.du.date, conseillee: ch.du.conseillee, modifs: ch.du.modifs, retard: ecartJours_(ch.du.conseillee, today), round: r.round };
     }
-    o.aujourdhuiChangement = ch.some(function (e) { return e.conseillee === today && !e.sansChangement; });
-    o.prochain = ch.filter(function (e) { return e.conseillee > today && !e.sansChangement; })[0] || null;
+    o.aujourdhuiChangement = ch.some(function (e) { return e.conseillee === today; });
+    o.prochain = ch.filter(function (e) { return !e.passe; })[0] || null;
     // Plan de rattrapage (récolte avancée) : il prime sur la consigne de la semaine tant qu'il dure
     var pa = planActif_(salle, r.round);
     if (pa) {
@@ -626,21 +678,6 @@ function resumeSalle_(salle, reg, plan, cal, today, reglagesTous, rappels, tache
     }
   }
   o.propose = o.propose || o.attendu || null;
-  // Tâches Climat du calendrier
-  var tc = taches.filter(function (t) { return t.salle === salle; });
-  o.tachesCalendrier = tc.filter(function (t) { return t.statut !== 'fait' && t.date <= plusJours_(today, 7); });
-  if (r) {
-    var chs = changements_(r, plan);
-    o.ecartsCalendrier = [];
-    tc.forEach(function (t) {
-      if (t.statut === 'fait') return;
-      var sem = semaineDeTache_(t.titre);
-      var e = chs.filter(function (x) { return x.semaine === sem; })[0];
-      var prevue = t.prevue || t.date; // date d'origine si la tâche a été reportée
-      if (e && prevue >= r.start && prevue <= r.recolte && e.conseillee !== prevue)
-        o.ecartsCalendrier.push({ titre: t.titre, calendrier: prevue, plan: e.conseillee, ecart: ecartJours_(e.conseillee, prevue) });
-    });
-  }
   // Dernière mesure Inkbird au registre
   if (r) {
     // Dernière valeur connue de CHAQUE grandeur : la nuit d'hier compte même si celle d'aujourd'hui manque
@@ -651,6 +688,37 @@ function resumeSalle_(salle, reg, plan, cal, today, reglagesTous, rappels, tache
     if (Object.keys(m).length) o.derniereMesure = { date: dates.tj || dates.tn || jours[jours.length - 1], m: m, dates: dates };
   }
   return o;
+}
+
+/**
+ * Suivi des changements de consigne d'un round (seulement ceux qui modifient une valeur, plus le départ).
+ * Un changement est « fait » dès qu'un réglage est inscrit dans l'app à sa date conseillée ou après
+ * (ou « déjà réglé » confirmé, ou tâche cochée au calendrier une fois la date passée).
+ * Il devient « dû » le jour conseillé à 7 h (jamais la nuit). Les changements passés non faits
+ * et dépassés par un plus récent sont « remplacés ».
+ */
+function suivi_(salle, r, plan, cal, regs, rappels, taches, today) {
+  var ch = changements_(r, plan).filter(function (e) { return !e.sansChangement; });
+  var regsR = regs.filter(function (x) { return x['Salle'] === salle && String(x['Round']) === String(r.round); });
+  var heureOk = heure_() >= '07:00';
+  ch.forEach(function (e) {
+    var c = cible_(r, e.semaine, plan);
+    e.cible = c; e.attendu = attendu_(c, cal);
+    var rg = regsR.filter(function (x) { return x['Date effective'] >= e.conseillee; })[0];
+    var rp = (rappels || []).filter(function (x) { return x['Salle'] === salle && String(x['Round']) === String(r.round) && x['Semaine'] === e.semaine; })[0];
+    var tc = e.conseillee <= today && (taches || []).filter(function (t) {
+      var d = t.prevue || t.date;
+      return t.salle === salle && t.statut === 'fait' && semaineDeTache_(t.titre) === e.semaine && d >= plusJours_(r.start, -3) && d <= plusJours_(r.recolte, 3);
+    })[0];
+    e.fait = !!(rg || rp || tc);
+    e.ackPar = rg ? 'réglage' : rp ? 'confirmé' : tc ? 'calendrier' : null;
+    e.reglage = rg ? resumeReglage_(rg) : null;
+    e.passe = e.conseillee < today || (e.conseillee === today && heureOk);
+  });
+  var passes = ch.filter(function (e) { return e.passe; }), dernier = passes[passes.length - 1] || null;
+  passes.forEach(function (e) { if (!e.fait && e !== dernier) e.remplace = dernier.semaine; });
+  ch.du = dernier && !dernier.fait ? dernier : null;
+  return ch;
 }
 
 function resumeReglage_(x) {
@@ -685,34 +753,138 @@ function semaineDeTache_(titre) {
   return m ? (m[1].charAt(0).toUpperCase() + m[1].slice(1).toLowerCase() + ' ' + m[2]) : null;
 }
 
-function cocherTacheCalendrier_(salle, semaine, details) {
-  var lock = LockService.getScriptLock(); lock.waitLock(20000);
+var fr_ = function (n) { return n === null || n === undefined ? '?' : String(n).replace('.', ','); };
+function titreTache_(semaine) { return 'Climat — ' + semaine.replace(' ', ' S'); }
+function detailsTache_(e, cal) {
+  var a = e.attendu || {}, c = e.cible || {};
+  var t = function (x, y) { return x === null || x === undefined ? '?' : fr_(x) + ' °C' + (y !== x && y !== null && y !== undefined ? ' (cible ' + fr_(y) + ' °C)' : ''); };
+  var s = 'Au panneau : jour ' + t(a.tj, c.tj) + ' · HR ' + fr_(a.hrj) + ' % | nuit ' + t(a.tn, c.tn) + ' · HR ' + fr_(a.hrn) + ' %' +
+    (a.rampe !== null && a.rampe !== undefined ? ' | rampe ' + fr_(a.rampe) + ' h' : '') + (a.co2 !== null && a.co2 !== undefined ? ' | CO₂ ' + fr_(a.co2) + ' ppm' : '');
+  if (e.modifs && e.modifs.length) s += '\nChangements : ' + e.modifs.map(function (m) { return m.champ + ' ' + fr_(m.de) + ' → ' + fr_(m.a); }).join(' ; ');
+  if (e.etape) s += '\nPlan de descente (récolte avancée) : étape ' + e.etape;
+  if (e.reglage && e.reglage.val) { var v = e.reglage.val; s += '\nRéglé le ' + e.reglage.date + ' ' + (e.reglage.heure || '') + ' : T ' + fr_(v.tj) + '/' + fr_(v.tn) + ' °C · HR ' + fr_(v.hrj) + '/' + fr_(v.hrn) + ' % · CO₂ ' + fr_(v.co2); }
+  s += '\nDate fixée par l\'app Climat (semaine de consigne, récolte ' + e.recolte + ').';
+  return s;
+}
+
+/**
+ * L'app Climat dicte les tâches « Climat » du calendrier : une tâche par changement de consigne,
+ * à la date conseillée, recalculée selon la date de récolte (FLO days du registre) et le plan de descente.
+ * Fait = réglage inscrit dans l'app. Semaine retirée ou remplacée = tâche annulée. Rien d'autre n'est touché.
+ */
+function syncCalendrier_(salles, force, simuler) {
+  var cache = CacheService.getScriptCache();
+  if (!force && !simuler && cache.get('syncCal')) return { saute: true };
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(25000)) return { occupe: true };
   try {
-    var cal = SpreadsheetApp.openById(CFG.CAL_ID);
-    var sh = cal.getSheetByName('Tâches');
-    var v = sh.getDataRange().getValues(), h = v[0];
-    var I = function (n) { return h.indexOf(n); };
-    var today = aujourdhui_();
-    var cands = [];
-    for (var i = 1; i < v.length; i++) {
-      if (String(v[i][I('Type')]) !== 'Climat' || String(v[i][I('Salle')]) !== salle || String(v[i][I('Statut')]) === 'fait') continue;
-      var d = dateCellule_(v[i][I('Date')]) || '';
-      if (d > plusJours_(today, 7)) continue;
-      var sem = semaineDeTache_(v[i][I('Titre')]);
-      cands.push({ i: i, sem: sem, d: d, rang: sem === semaine ? 0 : 1 });
+    if (!simuler) cache.put('syncCal', '1', 900);
+    var plan = majPlan_(false), cal = paramsCalendrier_(), today = aujourdhui_(), now = maintenant_();
+    var book = SpreadsheetApp.openById(CFG.CAL_ID), sh = book.getSheetByName('Tâches');
+    var v = sh.getDataRange().getValues(), h = v[0].map(String), I = {};
+    h.forEach(function (n, i) { I[n] = i; });
+    var dCel = function (x) { return x ? (dateCellule_(x) || String(x).slice(0, 10)) : ''; };
+    var lignes = [];
+    for (var i = 1; i < v.length; i++) if (String(v[i][I['Type']]) === 'Climat') lignes.push({ i: i, row: v[i] });
+    var taches = lignes.map(function (l) { return { salle: String(l.row[I['Salle']]), titre: String(l.row[I['Titre']]), statut: String(l.row[I['Statut']]), date: dCel(l.row[I['Date']]), prevue: I['Date prévue'] >= 0 ? dCel(l.row[I['Date prévue']]) : '' }; });
+    var cyc = book.getSheetByName('Cycles').getDataRange().getValues(), hc = cyc[0].map(String);
+    var reglages = reglagesActifs_(null), rappels = lireOnglet_('Rappels');
+    var modifiees = {}, nouvelles = [], jr = [], bilan = [];
+    var set = function (l, champs) {
+      var chg = false;
+      Object.keys(champs).forEach(function (k) {
+        if (I[k] === undefined) return;
+        var cur = l.row[I[k]], cs = cur instanceof Date ? dCel(cur) : String(cur === null || cur === undefined ? '' : cur);
+        if (cs !== String(champs[k])) { l.row[I[k]] = champs[k]; chg = true; }
+      });
+      if (chg) { l.row[I['Modifié par']] = 'app Climat'; l.row[I['Modifié le']] = now; modifiees[l.i] = l; }
+      return chg;
+    };
+    (salles || CFG.SALLES).forEach(function (salle) {
+      if (salle === CFG.SALLE_MERES) return;
+      var reg = lireRegistre_(salle, false);
+      reg.rounds.filter(function (r) { return r.recolte >= plusJours_(today, -3); }).forEach(function (r) {
+        var cy = cyc.slice(1).filter(function (c) { return c[hc.indexOf('Salle')] === salle && String(c[hc.indexOf('Onglet')]).trim() === r.onglet && c[hc.indexOf('Statut')] !== 'annulé'; })[0];
+        var cycleId = cy ? String(cy[hc.indexOf('ID')]) : '';
+        var regs = reglages.filter(function (x) { return x['Salle'] === salle; });
+        var ch = suivi_(salle, r, plan, cal, regs, rappels, taches, today);
+        // Plan de descente actif : ses étapes remplacent les semaines qu'il couvre
+        var pa = planActif_(salle, r.round), att = [];
+        ch.forEach(function (e) { att.push({ titre: titreTache_(e.semaine), e: e }); });
+        if (pa && pa.etapes.length) {
+          var d0 = pa.etapes[0].date, d1 = pa.etapes[pa.etapes.length - 1].date;
+          att.forEach(function (a) { if (a.e.conseillee >= d0 && a.e.conseillee <= d1 && !a.e.fait) a.e.remplace = 'plan de descente'; });
+          var regsR = regs.filter(function (x) { return String(x['Round']) === String(r.round); });
+          pa.etapes.forEach(function (st, k) {
+            var rg = regsR.filter(function (x) { return x['Date effective'] >= st.date; })[0];
+            var e = { semaine: st.semaine, date: st.date, conseillee: st.date, attendu: st.val, cible: st.attendu, modifs: [], fait: !!rg, reglage: rg ? resumeReglage_(rg) : null,
+              passe: st.date <= today, etape: (k + 1) + '/' + pa.etapes.length };
+            att.push({ titre: 'Climat — Descente ' + st.semaine.replace(' ', ' S') + ' · étape ' + (k + 1) + '/' + pa.etapes.length, e: e });
+          });
+        }
+        var mien = lignes.filter(function (l) {
+          if (String(l.row[I['Salle']]) !== salle) return false;
+          var d = dCel(l.row[I['Date prévue']]) || dCel(l.row[I['Date']]);
+          return (cycleId && String(l.row[I['Cycle']]) === cycleId) || (d >= plusJours_(r.start, -3) && d <= plusJours_(r.recolte, 3));
+        });
+        var principaux = [];
+        att.forEach(function (a) {
+          var e = a.e; e.recolte = r.recolte;
+          var cands = mien.filter(function (l) { return String(l.row[I['Titre']]) === a.titre; });
+          var l = cands.filter(function (x) { return String(x.row[I['Statut']]) !== 'annulée' && (!cycleId || String(x.row[I['Cycle']]) === cycleId); })[0] ||
+            cands.filter(function (x) { return String(x.row[I['Statut']]) !== 'annulée'; })[0] || cands[0];
+          if (l) principaux.push(l); // les autres candidats sont des doublons, annulés plus bas
+          var det = detailsTache_(e, cal), st = l ? String(l.row[I['Statut']]) : '';
+          var dateDue = e.conseillee >= today ? e.conseillee : today;
+          if (e.remplace) {
+            if (l && st === 'à faire') { set(l, { 'Statut': 'annulée', 'Motif': 'remplacée par ' + (e.remplace === 'plan de descente' ? 'le plan de descente' : 'la consigne ' + e.remplace) + ' (app Climat)' }); jr.push([salle, a.titre, 'annulée']); }
+            return;
+          }
+          if (!l) {
+            if (e.fait || (e.passe && e !== ch.du && !e.etape)) return; // pas de création dans le passé
+            var o = {}; h.forEach(function (k) { o[k] = ''; });
+            Object.assign(o, { 'ID': id_(), 'Salle': salle, 'Date': dateDue, 'Date prévue': e.conseillee, 'Type': 'Climat', 'Titre': a.titre, 'Détails': det,
+              'Statut': 'à faire', 'Créé par': 'app Climat', 'Créé le': now, 'Règle': 'CLIM', 'Cycle': cycleId, 'Auto': 'oui' });
+            nouvelles.push(h.map(function (k) { return o[k]; })); jr.push([salle, a.titre + ' ' + dateDue, 'création']);
+            return;
+          }
+          var champs = { 'Détails': det, 'Règle': 'CLIM', 'Auto': 'oui', 'Cycle': cycleId || String(l.row[I['Cycle']] || '') };
+          if (e.fait) {
+            if (st !== 'fait') { Object.assign(champs, { 'Statut': 'fait', 'Fait par': 'Phil', 'Fait le': e.reglage ? (e.reglage.date + ' ' + (e.reglage.heure || '')).trim() : now, 'Motif': '' }); jr.push([salle, a.titre, 'fait']); }
+            champs['Date prévue'] = e.conseillee;
+          } else if (st === 'fait' && e.conseillee > today) {
+            Object.assign(champs, { 'Statut': 'à faire', 'Fait par': '', 'Fait le': '', 'Date': dateDue, 'Date prévue': e.conseillee, 'Motif': '' }); jr.push([salle, a.titre, 'remise à faire (cochée à tort)']);
+          } else if (st === 'fait') {
+            // passée et cochée au calendrier : on la laisse faite
+          } else {
+            if (st !== 'à faire') jr.push([salle, a.titre, 'remise à faire']);
+            Object.assign(champs, { 'Statut': 'à faire', 'Motif': '', 'Date prévue': e.conseillee, 'Date': e.conseillee >= today ? e.conseillee : (dCel(l.row[I['Date']]) >= e.conseillee && dCel(l.row[I['Date']]) <= today ? dCel(l.row[I['Date']]) : today) });
+          }
+          if (set(l, champs) && champs['Date'] && champs['Date'] !== dCel(l.row[I['Date']])) jr.push([salle, a.titre + ' → ' + champs['Date'], 'date']);
+        });
+        // Tâches Climat du round que l'app ne prévoit plus (semaine retirée par la compression ou la récolte avancée, doublons)
+        mien.forEach(function (l) {
+          if (principaux.indexOf(l) >= 0 || String(l.row[I['Statut']]) !== 'à faire') return;
+          var t = String(l.row[I['Titre']]), prevu = att.some(function (a) { return a.titre === t; });
+          set(l, { 'Statut': 'annulée', 'Motif': prevu ? 'doublon (app Climat)' : 'semaine retirée du round par l\'app Climat (récolte ' + r.recolte + ')' });
+          jr.push([salle, t, 'annulée']);
+        });
+        bilan.push(salle + ' · ' + r.onglet + ' : ' + att.filter(function (a) { return !a.e.remplace; }).length + ' changement(s)');
+      });
+    });
+    if (simuler) return { simulation: true, modifiees: Object.keys(modifiees).map(function (k) { var l = modifiees[k]; return l.row[I['Salle']] + ' · ' + l.row[I['Titre']] + ' · ' + l.row[I['Statut']] + ' · ' + dCel(l.row[I['Date']]); }),
+      creees: nouvelles.map(function (x) { return x[I['Salle']] + ' · ' + x[I['Titre']] + ' · ' + x[I['Date']]; }), actions: jr, bilan: bilan };
+    Object.keys(modifiees).forEach(function (k) { var l = modifiees[k]; sh.getRange(l.i + 1, 1, 1, h.length).setValues([l.row]); });
+    if (nouvelles.length) sh.getRange(sh.getLastRow() + 1, 1, nouvelles.length, h.length).setValues(nouvelles);
+    if (jr.length) {
+      try {
+        var sj = book.getSheetByName('Journal');
+        sj.getRange(sj.getLastRow() + 1, 1, 1, 6).setValues([[now, 'app Climat', 'synchro', 'tâche', '', 'Tâches climat : ' + jr.map(function (x) { return x[0].replace('Salle ', 'S') + ' ' + x[1] + ' (' + x[2] + ')'; }).join(' ; ')]]);
+      } catch (e) {}
+      journal_('calendrier', 'Tâches', '', jr.map(function (x) { return x.join(' · '); }).join(' ; ').slice(0, 4000));
     }
-    if (!cands.length) return null;
-    cands.sort(function (a, b) { return a.rang - b.rang || (a.d < b.d ? 1 : -1); });
-    var t = cands[0], row = t.i + 1, now = maintenant_();
-    sh.getRange(row, I('Statut') + 1).setValue('fait');
-    sh.getRange(row, I('Fait par') + 1).setValue('Phil');
-    sh.getRange(row, I('Fait le') + 1).setValue(now);
-    sh.getRange(row, I('Modifié par') + 1).setValue('Phil');
-    sh.getRange(row, I('Modifié le') + 1).setValue(now);
-    var id = String(v[t.i][I('ID')]), titre = String(v[t.i][I('Titre')]);
-    try { cal.getSheetByName('Journal').appendRow([now, 'Phil', 'fait', 'tâche', id, salle + ' · ' + titre + ' · coché depuis l\'app Climat · ' + details]); } catch (e) {}
-    CacheService.getScriptCache().remove('tachesClimat');
-    return { id: id, titre: titre, date: t.d };
+    cache.remove('tachesClimat');
+    return { modifiees: Object.keys(modifiees).length, creees: nouvelles.length, actions: jr, bilan: bilan };
   } finally { lock.releaseLock(); }
 }
 
@@ -733,7 +905,8 @@ function salle_(salle, ongletVoulu, force) {
     r = reg.rounds.filter(function (x) { return x.start <= today; }).pop() || reg.rounds[reg.rounds.length - 1];
   }
   res.ongletAffiche = r ? r.onglet : null;
-  res.editable = !!(r && r.gacp);
+  res.editable = !!r;
+  res.gacp = !!(r && r.gacp);
   if (r) {
     res.semaines = semainesRound_(r, plan, cal, today);
     res.roundAffiche = { onglet: r.onglet, start: r.start, veg: r.veg, flo: r.flo, recolte: r.recolte, floJ1: plusJours_(r.start, r.veg), fin: r.fin };
@@ -742,14 +915,13 @@ function salle_(salle, ongletVoulu, force) {
     res.semaines = [{ semaine: 'Veg 1', courante: true, cible: cv, attendu: attendu_(cv, cal), source: cv.source }];
   }
   if (r) {
-    res.changements = changements_(r, plan).map(function (e) {
-      e.confirme = regs.some(function (x) { return x['Round'] == r.round && x['Semaine'] === e.semaine; });
-      return e;
+    res.changements = suivi_(salle, r, plan, cal, regs, lireOnglet_('Rappels'), tachesClimat_(), today).map(function (e) {
+      return { semaine: e.semaine, date: e.date, conseillee: e.conseillee, modifs: e.modifs, confirme: e.fait, passe: e.passe, remplace: e.remplace || null };
     });
     // Comparaison jour par jour jusqu'à aujourd'hui
     var fin = r.fin < today ? r.fin : today, jours = [];
     for (var iso = r.start; iso <= fin; iso = plusJours_(iso, 1)) {
-      var j = ecartJours_(r.start, iso) + 1, s = semaineDuJour_(r.veg, r.flo, j);
+      var j = ecartJours_(r.start, iso) + 1, s = semaineConsigne_(r, iso);
       if (!s) break;
       var c = cible_(r, s.label, plan), att = attendu_(c, cal), rg = reglageA_(regs, iso), mes = r.mesures[iso] || null;
       jours.push({ date: iso, jour: j, semaine: s.label, cible: { tj: c.tj, hrj: c.hrj, tn: c.tn, hrn: c.hrn, co2: c.co2, hrnMax: c.hrnMax },
@@ -822,8 +994,6 @@ function enregistrerReglage_(p) {
   var semaine = p.semaine || (x.sit.vide ? '' : x.sit.semaine);
   var c = x.cible || {};
   var id = id_(), now = maintenant_();
-  var tache = null;
-  if (p.cocherCalendrier) { try { tache = cocherTacheCalendrier_(p.salle, semaine, 'T ' + val.tj + '/' + val.tn + ' °C · HR ' + val.hrj + '/' + val.hrn + ' %'); } catch (e) { tache = { erreur: String(e.message || e) }; } }
   var lock = LockService.getScriptLock(); lock.waitLock(20000);
   try {
     ss_().getSheetByName('Réglages').appendRow([id, now, iso, p.heure || heure_(), p.salle, x.sit.round || (x.sit.continu ? 'continu' : ''), x.sit.phase || '', semaine,
@@ -831,13 +1001,16 @@ function enregistrerReglage_(p) {
       c.tj, c.hrj, c.tn, c.hrn, c.co2, c.rampe,
       x.attendu ? x.attendu.tj : '', x.attendu ? x.attendu.tn : '', c.source || (x.sit.vide ? 'Salle vide' : ''),
       verif.ok === null ? 'sans cible' : verif.ok ? 'conforme' : 'écart', verif.ecarts.join(' ; '), p.note || '', 'Phil', 'actif', '', '',
-      tache && tache.id ? tache.id + ' · ' + tache.titre : '']);
+      '']);
   } finally { lock.releaseLock(); }
   journal_('réglage', p.salle, id, semaine + ' · ' + JSON.stringify(val) + (verif.ecarts.length ? ' · écarts : ' + verif.ecarts.join(' ; ') : ''));
   var registre = null;
   try { registre = ecrireRegleRegistre_(p.salle, iso, val, p.heure || heure_()); } catch (e) { registre = { ok: false, motif: String(e.message || e) }; }
   CacheService.getScriptCache().remove('reg:' + p.salle);
-  return { id: id, conformite: verif, tache: tache, registre: registre };
+  var calendrier = null;
+  try { calendrier = syncCalendrier_([p.salle], true); } catch (e) { calendrier = { erreur: String(e.message || e) }; }
+  return { id: id, conformite: verif, registre: registre, calendrier: calendrier, semaine: semaine,
+    reglage: { id: id, date: iso, heure: p.heure || heure_(), semaine: semaine, round: x.sit.round, val: val } };
 }
 
 function enregistrerIR_(p) {
@@ -917,7 +1090,9 @@ function actionRappel_(p) {
   var id = id_();
   ss_().getSheetByName('Rappels').appendRow([id, maintenant_(), p.salle, p.round, p.semaine, p.date, p.action || 'ignoré', p.note || '']);
   journal_('rappel ' + (p.action || 'ignoré'), p.salle, id, p.semaine + ' · ' + (p.note || ''));
-  return { id: id };
+  var calendrier = null;
+  try { calendrier = syncCalendrier_([p.salle], true); } catch (e) { calendrier = { erreur: String(e.message || e) }; }
+  return { id: id, calendrier: calendrier };
 }
 
 /** Moyenne des deltas IR par semaine (à reporter dans l'onglet « T feuille nuit » du plan). */
@@ -1096,7 +1271,8 @@ function modifierCible_(p) {
   var lock = LockService.getScriptLock(); lock.waitLock(30000);
   try {
     var ctx = ctxRound_(p.salle, p.onglet);
-    if (!ctx || ctx.tableCol < 0) throw new Error('Le registre de ' + p.salle + ' n\'a pas de tableau de consignes (format GACP au prochain round).');
+    if (!ctx) throw new Error('Salle des mères : cibles non modifiables.');
+    if (ctx.tableCol < 0) return modifierSurcharge_(p, ctx);
     var semaines = (p.semaines || []).filter(function (s) { return SEMAINES.indexOf(s) >= 0; });
     if (!semaines.length) throw new Error('Aucune semaine choisie.');
     var champs = Object.keys(p.valeurs || {}).filter(function (k) { return TABLE_OFF[k] !== undefined && num_(p.valeurs[k]) !== null; });
@@ -1125,7 +1301,38 @@ function modifierCible_(p) {
     journal_('cible', p.salle, id, txt + (figes ? ' · ' + figes + ' consigne(s) passée(s) figée(s)' : ''));
     CacheService.getScriptCache().remove('reg:' + p.salle);
     return { modifs: modifs, figes: figes, id: id };
-  } finally { lock.releaseLock(); }
+  } finally { lock.releaseLock(); apresCible_(p.salle); }
+}
+
+function apresCible_(salle) { try { syncCalendrier_([salle], true); } catch (e) { journal_('erreur', 'synchro calendrier', '', String(e.message || e)); } }
+
+/** Registre sans tableau (ancien format) : la cible ajustée est gardée dans l'app, onglet « Cibles ajustées ». */
+function modifierSurcharge_(p, ctx) {
+  var plan = majPlan_(false), reg = lireRegistre_(p.salle, true);
+  var r = reg.rounds.filter(function (x) { return x.onglet === ctx.onglet; })[0];
+  if (!r) throw new Error('Round introuvable : ' + ctx.onglet);
+  var semaines = (p.semaines || []).filter(function (s) { return SEMAINES.indexOf(s) >= 0; });
+  var champs = Object.keys(p.valeurs || {}).filter(function (k) { return TABLE_OFF[k] !== undefined && num_(p.valeurs[k]) !== null; });
+  if (!semaines.length || !champs.length) throw new Error('Aucune valeur à modifier.');
+  var modifs = [];
+  semaines.forEach(function (s) {
+    var c = cible_(r, s, plan); if (!c) return;
+    champs.forEach(function (k) {
+      var anc = c[k], nouv = num_(p.valeurs[k]);
+      if (p.mode === 'decaler') nouv = anc === null || anc === undefined ? null : arr1_(anc + nouv);
+      if (nouv === null || anc === nouv) return;
+      modifs.push({ semaine: s, champ: k, de: anc, a: nouv });
+    });
+  });
+  if (!modifs.length) return { modifs: [], figes: 0 };
+  var sh = tab_('Cibles ajustées', SURCH_HEAD), id = id_(), now = maintenant_();
+  sh.getRange(sh.getLastRow() + 1, 1, modifs.length, SURCH_HEAD.length).setValues(modifs.map(function (m) {
+    return [id, now, p.salle, r.round, r.onglet, m.semaine, m.champ, m.a, m.de, p.motif || '', 'Phil']; }));
+  var sh2 = tab_('Modifs cibles', ['ID', 'Horodatage', 'Salle', 'Round', 'Semaine', 'Champ', 'Ancienne valeur', 'Nouvelle valeur', 'Motif', 'Par']);
+  sh2.getRange(sh2.getLastRow() + 1, 1, modifs.length, 10).setValues(modifs.map(function (m) { return [id, now, p.salle, r.round, m.semaine, CHAMPS[m.champ], m.de, m.a, p.motif || '', 'Phil']; }));
+  journal_('cible', p.salle, id, 'Cible ajustée (registre sans tableau) : ' + resumeModifs_(modifs) + (p.motif ? ' — ' + p.motif : ''));
+  CacheService.getScriptCache().remove('reg:' + p.salle);
+  return { modifs: modifs, figes: 0, id: id, dansApp: true };
 }
 
 function resumeModifs_(modifs) {
@@ -1149,7 +1356,7 @@ function rattrapage_(r2, plan, cal, depuis, depart, maxT, maxHR) {
   for (var iso = depuis; iso <= r2.fin; iso = plusJours_(iso, 1)) {
     var dw = jourSemaine_(iso);
     if (dw === 0 || dw === 6) continue;
-    var j = ecartJours_(r2.start, iso) + 1, s = semaineDuJour_(r2.veg, r2.flo, j);
+    var s = semaineConsigne_(r2, iso);
     if (!s) break;
     var att = attendu_(cible_(r2, s.label, plan), cal);
     var nxt = { tj: vers(cur.tj, att.tj, maxT), tn: vers(cur.tn, att.tn, maxT), hrj: vers(cur.hrj, att.hrj, maxHR), hrn: vers(cur.hrn, att.hrn, maxHR), co2: att.co2, rampe: att.rampe };
@@ -1172,7 +1379,7 @@ function descente_(p, appliquer) {
   var r2 = cloneRound_(r, flo);
   var jour = ecartJours_(r.start, today) + 1;
   if (jour > r.veg + flo) throw new Error('Avec ' + flo + ' j de FLO, la récolte serait déjà passée.');
-  var s1 = semaineDuJour_(r.veg, r.flo, jour), s2 = semaineDuJour_(r2.veg, r2.flo, jour);
+  var s1 = semaineConsigne_(r, today), s2 = semaineConsigne_(r2, today);
   var regs = reglagesActifs_(p.salle), last = regs.length ? regVal_(regs[regs.length - 1]) : null;
   var depart = last || attendu_(cible_(r, s1 ? s1.label : 'Veg 1', plan), cal);
   var maxT = num_(p.maxT) || 1, maxHR = num_(p.maxHR) || 3;
@@ -1197,7 +1404,7 @@ function descente_(p, appliquer) {
     var c = CacheService.getScriptCache(); c.remove('reg:' + p.salle); c.remove('tachesClimat');
     out.applique = true; out.id = id;
     return out;
-  } finally { lock.releaseLock(); }
+  } finally { lock.releaseLock(); if (appliquer) apresCible_(p.salle); }
 }
 
 /** Plan de rattrapage actif d'une salle (dernier plan « actif » du round en cours). */
@@ -1239,9 +1446,9 @@ function semainesRound_(r, plan, cal, today) {
   SEMAINES.forEach(function (s) {
     var e = ch.filter(function (x) { return x.semaine === s; })[0];
     var c = cible_(r, s, plan);
-    var idx = ch.indexOf(e), fin = e ? (ch[idx + 1] ? plusJours_(ch[idx + 1].date, -1) : r.fin) : null;
+    var idx = ch.indexOf(e), nx = e ? ch[idx + 1] : null, fin = e ? (nx ? plusJours_(nx.conseillee, -1) : r.fin) : null;
     out.push({ semaine: s, debut: e ? e.date : null, conseillee: e ? e.conseillee : null, fin: fin, absente: !e,
-      courante: !!(e && e.date <= today && fin >= today), cible: { tj: c.tj, hrj: c.hrj, tn: c.tn, hrn: c.hrn, co2: c.co2, rampe: c.rampe, vpd: c.vpd, vpdMin: c.vpdMin, vpdMax: c.vpdMax, hrnMax: c.hrnMax, dif: c.dif },
+      courante: !!(e && e.conseillee <= today && fin >= today), cible: { tj: c.tj, hrj: c.hrj, tn: c.tn, hrn: c.hrn, co2: c.co2, rampe: c.rampe, vpd: c.vpd, vpdMin: c.vpdMin, vpdMax: c.vpdMax, hrnMax: c.hrnMax, dif: c.dif },
       attendu: attendu_(c, cal), divergences: c.divergences, source: c.source });
   });
   return out;
