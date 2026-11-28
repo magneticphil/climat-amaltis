@@ -830,7 +830,7 @@ function syncCalendrier_(salles, force, simuler) {
         var principaux = [];
         att.forEach(function (a) {
           var e = a.e; e.recolte = r.recolte;
-          var cands = mien.filter(function (l) { return String(l.row[I['Titre']]) === a.titre; });
+          var cands = mien.filter(function (l) { var cy = String(l.row[I['Cycle']] || ''); return String(l.row[I['Titre']]) === a.titre && (!cycleId || !cy || cy === cycleId); });
           var l = cands.filter(function (x) { return String(x.row[I['Statut']]) !== 'annulée' && (!cycleId || String(x.row[I['Cycle']]) === cycleId); })[0] ||
             cands.filter(function (x) { return String(x.row[I['Statut']]) !== 'annulée'; })[0] || cands[0];
           if (l) principaux.push(l); // les autres candidats sont des doublons, annulés plus bas
