@@ -142,6 +142,7 @@ ul.list .meta{grid-column:2;font-size:.78rem;color:var(--muted)}
 details summary{cursor:pointer;font-weight:600;color:var(--accent);font-size:.9rem}
 details[open] summary{margin-bottom:10px}
 @media (max-width:370px){.g .val{font-size:1.7rem}.ed{grid-template-columns:1fr 1fr}}
+#maj.tourne{animation:tourne 1s linear infinite;opacity:.6}@keyframes tourne{to{transform:rotate(360deg)}}
 </style>
 </head>
 <body>
@@ -241,7 +242,7 @@ setInterval(viderFile, 30000); window.addEventListener('online', viderFile);
 /* ---------- Connexion ---------- */
 async function connexion(code) {
   S.code = code;
-  try { await api('ping'); store('clim_code', code); $('login').hidden = true; $('app').hidden = false; await charger(); viderFile(); }
+  try { await charger(); store('clim_code', code); $('login').hidden = true; $('app').hidden = false; viderFile(); }
   catch (e) { S.code = null; store('clim_code', null); $('app').hidden = true; $('login').hidden = false; if (code) toast(e.auth ? 'Code refusé. Vérifiez les 6 chiffres (après 10 essais ratés, attendez 10 minutes).' : e.message); }
 }
 $('go').onclick = () => {
@@ -253,7 +254,9 @@ $('code').onkeydown = e => { if (e.key === 'Enter') $('go').click(); };
 if (/^https:\/\//.test(API_URL)) $('apiBloc').hidden = true;
 
 async function charger(force) {
-  const r = await api('accueil', { force: !!force });
+  $('maj').classList.add('tourne');
+  let r;
+  try { r = await api('accueil', { force: !!force }); } finally { $('maj').classList.remove('tourne'); }
   S.acc = r; store('clim_acc', r);
   if (force) S.det = {};
   if (!S.salle || !r.salles.find(x => x.salle === S.salle)) { const a = r.salles.find(s => s.rappel); S.salle = (a || r.salles[1] || r.salles[0]).salle; }

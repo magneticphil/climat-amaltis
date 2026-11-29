@@ -31,7 +31,7 @@ var CFG = {
   TOL: { T: 1, HR: 5, DIF: 1.5, MARGE: 3 },
   // Tolérances de saisie : écart entre la consigne réglée et la consigne attendue
   TOL_REGLAGE: { T: 0.3, HR: 1.5, CO2: 60, RAMPE: 0.25 },
-  CACHE_S: 600
+  CACHE_S: 7200
 };
 
 var SEMAINES = ['Veg 1', 'Veg 2', 'Flo 1', 'Flo 2', 'Flo 3', 'Flo 4', 'Flo 5', 'Flo 6', 'Flo 7', 'Flo 8', 'Flo 9', 'Flo 10'];
@@ -319,11 +319,11 @@ function majPlan_(force) {
     cands.push({ n: +m[1], f: f, t: f.getLastUpdated().getTime() });
   }
   cands.sort(function (a, b) { return b.n - a.n || b.t - a.t; });
-  if (!cands.length) { if (stocke) { c.put('plan', JSON.stringify(stocke), 3600); return stocke; } throw new Error('Aucun fichier Plan_VPD_vNN trouvé dans Drive.'); }
+  if (!cands.length) { if (stocke) { c.put('plan', JSON.stringify(stocke), 7200); return stocke; } throw new Error('Aucun fichier Plan_VPD_vNN trouvé dans Drive.'); }
   var meilleur = cands[0];
   var modif = meilleur.f.getLastUpdated().toISOString();
   if (stocke && stocke.fileId === meilleur.f.getId() && stocke.modifie === modif && !force) {
-    c.put('plan', JSON.stringify(stocke), 3600); return stocke;
+    c.put('plan', JSON.stringify(stocke), 7200); return stocke;
   }
   var plan = null, erreurs = [];
   for (var ci = 0; ci < cands.length && !plan; ci++) {
@@ -369,7 +369,7 @@ function majPlan_(force) {
   plan.modifie = modif;
   plan.lu = maintenant_();
   sh.getRange('A2:C2').setValues([['plan', JSON.stringify(plan), plan.lu]]);
-  c.put('plan', JSON.stringify(plan), 3600);
+  c.put('plan', JSON.stringify(plan), 7200);
   journal_('plan', 'Plan VPD', plan.fileId, 'Lecture de ' + plan.nom);
   return plan;
 }
@@ -783,7 +783,7 @@ function tachesClimat_() {
         titre: String(v[i][iTi]), statut: String(v[i][iSt]), details: String(v[i][iDe] || '') });
     }
   } catch (e) {}
-  c.put('tachesClimat', JSON.stringify(out), 300);
+  c.put('tachesClimat', JSON.stringify(out), 1800);
   return out;
 }
 
@@ -798,7 +798,22 @@ function semaineDeTache_(titre) {
 function installerMiseAJourQuotidienne() {
   ScriptApp.getProjectTriggers().forEach(function (t) { if (t.getHandlerFunction() === 'miseAJourQuotidienne') ScriptApp.deleteTrigger(t); });
   ScriptApp.newTrigger('miseAJourQuotidienne').timeBased().everyDays(1).atHour(6).inTimezone(CFG.TZ).create();
+  ScriptApp.getProjectTriggers().forEach(function (t) { if (t.getHandlerFunction() === 'rechauffer') ScriptApp.deleteTrigger(t); });
+  ScriptApp.newTrigger('rechauffer').timeBased().everyHours(1).create();
   Logger.log('Mise à jour quotidienne installée (vers 6 h).');
+}
+/**
+ * Toutes les heures (7 h – 21 h) : relit registres, plan et tâches pour que l'app s'ouvre vite
+ * (données en cache) et que les modifications faites directement dans un registre soient vues dans l'heure.
+ */
+function rechauffer() {
+  var h = heure_();
+  if (h < '06:30' || h > '21:30') return;
+  try { majPlan_(false); } catch (e) {}
+  try { reporterPlanEnAttente_(); } catch (e) {}
+  CFG.SALLES.forEach(function (s) { try { lireRegistre_(s, true); } catch (e) {} });
+  var c = CacheService.getScriptCache(); c.remove('tachesClimat');
+  try { tachesClimat_(); } catch (e) {}
 }
 /** Relit les registres (FLO days, tableaux) puis met à jour la colonne idx des registres GACP et le calendrier. */
 function miseAJourQuotidienne() {
