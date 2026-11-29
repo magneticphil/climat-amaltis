@@ -332,6 +332,23 @@ function majPlan_(force) {
     throw new Error('Lecture du plan impossible : ' + erreurs.join(' ; '));
   }
   if (meilleur !== cands[0]) plan.avertissement = 'Version la plus récente illisible (' + erreurs.join(' ; ') + ') ; ' + meilleur.f.getName() + ' utilisée.';
+  // Colonne absente de la nouvelle version (ex. CO₂ jour retiré) : on garde les valeurs de la lecture précédente
+  if (true) {
+    stocke = stocke && stocke.semaines ? stocke : { semaines: {} };
+    ['co2', 'rampe', 'tj', 'hrj', 'tn', 'hrn'].forEach(function (k) {
+      var vide = Object.keys(plan.semaines).every(function (w) { var x = plan.semaines[w][k]; return x === null || x === undefined || x === ''; });
+      if (!vide) return;
+      var repris = false;
+      var prendre = function (src) { Object.keys(plan.semaines).forEach(function (w) { var o = src.semaines[w]; if (o && o[k] !== null && o[k] !== undefined && o[k] !== '') { plan.semaines[w][k] = o[k]; repris = true; } }); };
+      prendre(stocke);
+      // Sinon : version précédente du fichier (autre Plan_VPD lisible)
+      for (var q = 0; q < cands.length && !repris; q++) {
+        if (cands[q] === meilleur) continue;
+        try { prendre(lirePlanFichier_(cands[q].f)); } catch (e) {}
+      }
+      if (repris) plan.avertissement = (plan.avertissement ? plan.avertissement + ' ' : '') + 'Colonne « ' + k + ' » absente du plan : valeurs de la version précédente conservées.';
+    });
+  }
   plan.version = 'v' + meilleur.n;
   plan.nom = meilleur.f.getName();
   plan.fileId = meilleur.f.getId();
