@@ -136,7 +136,11 @@ function doPost(e) {
       descenteApercu: function () { return descente_(p, false); },
       descente: function () { return descente_(p, true); },
       historique: function () { return historique_(p.salle); },
-      sync: function () { return { calendrier: syncCalendrier_(p.salle ? [p.salle] : null, !!p.force, !!p.simuler) }; }
+      reporterPlan: function () {
+        if (p.ancien) { var o = reporterPlan_(p.ancien, majPlan_(false), !!p.simuler); if (!p.simuler) syncCalendrier_(null, true); return { reports: o }; }
+        var o2 = reporterPlanEnAttente_(); if (o2.length) syncCalendrier_(null, true); return { reports: o2 };
+      },
+      sync: function () { try { if (!p.simuler && !CacheService.getScriptCache().get('syncCal')) reporterPlanEnAttente_(); } catch (e) {} return { calendrier: syncCalendrier_(p.salle ? [p.salle] : null, !!p.force, !!p.simuler) }; }
     };
     if (!actions[a]) return json_({ ok: false, erreur: 'Action inconnue : ' + a });
     var out = actions[a]();
@@ -332,6 +336,16 @@ function majPlan_(force) {
     throw new Error('Lecture du plan impossible : ' + erreurs.join(' ; '));
   }
   if (meilleur !== cands[0]) plan.avertissement = 'Version la plus récente illisible (' + erreurs.join(' ; ') + ') ; ' + meilleur.f.getName() + ' utilisée.';
+  // Plan modifié : l'ancienne version est gardée « à reporter » dans les tableaux des registres GACP
+  try {
+    if (stocke && stocke.semaines && !sh.getRange('B3').getValue()) {
+      var champsP = ['tj', 'hrj', 'tn', 'hrn', 'co2', 'rampe'], diffP = Object.keys(plan.semaines).some(function (w) {
+        var o = stocke.semaines[w] || {}, n = plan.semaines[w] || {};
+        return champsP.some(function (k) { return n[k] !== null && n[k] !== undefined && n[k] !== '' && o[k] !== n[k]; });
+      });
+      if (diffP) sh.getRange('A3:C3').setValues([['à reporter', JSON.stringify({ version: stocke.version, semaines: stocke.semaines }), maintenant_()]]);
+    }
+  } catch (e) {}
   // Colonne absente de la nouvelle version (ex. CO₂ jour retiré) : on garde les valeurs de la lecture précédente
   if (true) {
     stocke = stocke && stocke.semaines ? stocke : { semaines: {} };
@@ -788,9 +802,65 @@ function installerMiseAJourQuotidienne() {
 }
 /** Relit les registres (FLO days, tableaux) puis met à jour la colonne idx des registres GACP et le calendrier. */
 function miseAJourQuotidienne() {
-  CacheService.getScriptCache().removeAll(CFG.SALLES.map(function (s) { return 'reg:' + s; }).concat(['calp3', 'tachesClimat', 'syncCal']));
+  CacheService.getScriptCache().removeAll(CFG.SALLES.map(function (s) { return 'reg:' + s; }).concat(['calp3', 'tachesClimat', 'syncCal', 'plan']));
+  try { var rp = reporterPlanEnAttente_(); if (rp.length) journal_('report plan', 'registres', '', rp.join(' ; ')); } catch (e) { journal_('erreur', 'report plan', '', String(e.message || e)); }
   var r = syncCalendrier_(null, true);
   journal_('mise à jour quotidienne', 'calendrier', '', JSON.stringify(r).slice(0, 2000));
+}
+
+/**
+ * Plan VPD modifié → tableaux de consignes des registres GACP (rounds en cours ou à venir).
+ * Semaine en cours et suivantes seulement ; une valeur n'est changée que si le registre avait encore
+ * la valeur de l'ancien plan (les valeurs personnalisées par salle sont conservées). Trace au registre.
+ */
+function reporterPlan_(ancien, nouveau, simuler) {
+  var today = aujourdhui_(), out = [], now = maintenant_();
+  CFG.SALLES.forEach(function (salle) {
+    if (salle === CFG.SALLE_MERES) return;
+    var reg = lireRegistre_(salle, true);
+    reg.rounds.filter(function (r) { return r.table && r.recolte >= today; }).forEach(function (r) {
+      var sc = semaineConsigne_(r, today), i0 = sc ? SEMAINES.indexOf(sc.label) : (r.start > today ? 0 : 99);
+      var modifs = [];
+      SEMAINES.forEach(function (s, i) {
+        if (i < i0) return;
+        var t = r.table[s], a = ancien.semaines[s], n = nouveau.semaines[s];
+        if (!t || !a || !n) return;
+        ['tj', 'hrj', 'tn', 'hrn', 'co2', 'rampe'].forEach(function (k) {
+          var vn = num_(n[k]), va = num_(a[k]), vt = num_(t[k]);
+          if (vn === null || va === null || vn === va || vt !== va) return;
+          modifs.push({ semaine: s, champ: k, de: vt, a: vn });
+        });
+      });
+      if (!modifs.length) return;
+      out.push(salle + ' · ' + r.onglet + ' : ' + resumeModifs_(modifs));
+      if (simuler) return;
+      var lock = LockService.getScriptLock(); lock.waitLock(30000);
+      try {
+        var ctx = ctxRound_(salle, r.onglet);
+        if (ctx.tableCol < 0) return;
+        figerPasses_(ctx);
+        modifs.forEach(function (m) {
+          for (var q = 4; q < Math.min(ctx.v.length, 30); q++) if (String(ctx.v[q][ctx.tableCol]).trim() === m.semaine) { ctx.sh.getRange(q + 1, ctx.tableCol + TABLE_OFF[m.champ] + 1).setValue(m.a); break; }
+        });
+        var txt = 'Plan VPD ' + (nouveau.version || '') + ' modifié, reporté (app Climat) : ' + resumeModifs_(modifs);
+        ajouterObservation_(ctx, today, txt);
+        var shm = tab_('Modifs cibles', ['ID', 'Horodatage', 'Salle', 'Round', 'Semaine', 'Champ', 'Ancienne valeur', 'Nouvelle valeur', 'Motif', 'Par']), id = id_();
+        shm.getRange(shm.getLastRow() + 1, 1, modifs.length, 10).setValues(modifs.map(function (m) { return [id, now, salle, r.round, m.semaine, CHAMPS[m.champ], m.de, m.a, 'Plan VPD modifié', 'app Climat']; }));
+        journal_('report plan', salle, id, txt);
+        CacheService.getScriptCache().remove('reg:' + salle);
+      } finally { lock.releaseLock(); }
+    });
+  });
+  return out;
+}
+/** Report en attente (ancienne version du plan gardée par majPlan_) puis effacé. */
+function reporterPlanEnAttente_() {
+  var sh = ss_().getSheetByName('Plan'), v = sh.getRange('B3').getValue();
+  if (!v) return [];
+  var ancien = JSON.parse(v), nouveau = majPlan_(false);
+  var out = reporterPlan_(ancien, nouveau, false);
+  sh.getRange('A3:C3').clearContent();
+  return out;
 }
 
 /**
