@@ -273,16 +273,14 @@ function semaineConsigne_(round, iso) {
 
 // ───────────────────────────── Paramètres du calendrier ─────────────────────────────
 function paramsCalendrier_() {
-  var c = CacheService.getScriptCache(), k = 'calp2';
+  var c = CacheService.getScriptCache(), k = 'calp3';
   var hit = c.get(k); if (hit) return JSON.parse(hit);
-  var out = { offJour: -1, offNuit: 0, registres: {} };
+  var out = { offJour: 0, offNuit: 0, registres: {} }; // décalage thermostat abandonné : la valeur au panneau = la cible
   try {
     var cal = SpreadsheetApp.openById(CFG.CAL_ID);
     var v = cal.getSheetByName('Paramètres').getDataRange().getValues();
     v.forEach(function (r) {
       var nom = String(r[0] || '');
-      if (/décalage thermostat jour/i.test(nom) && num_(r[1]) !== null) out.offJour = num_(r[1]);
-      if (/décalage thermostat nuit/i.test(nom) && num_(r[1]) !== null) out.offNuit = num_(r[1]);
     });
     out.feries = [];
     try { cal.getSheetByName('Fériés').getDataRange().getValues().slice(1).forEach(function (r) { var d = dateCellule_(r[0]); if (d) out.feries.push(d); }); } catch (e) {}
@@ -546,7 +544,7 @@ function changements_(round, plan) {
     var c = cible_(round, s, plan);
     var diff = [];
     if (prevC && c) [['tj', 'T jour'], ['hrj', 'HR jour'], ['tn', 'T nuit'], ['hrn', 'HR nuit'], ['co2', 'CO₂'], ['rampe', 'Rampe']].forEach(function (f) {
-      if (c[f[0]] !== prevC[f[0]]) diff.push({ champ: f[1], de: prevC[f[0]], a: c[f[0]] });
+      if (c[f[0]] !== prevC[f[0]]) diff.push({ champ: f[1], k: f[0], de: prevC[f[0]], a: c[f[0]] });
     });
     out.push({ semaine: s, de: prev, date: iso, conseillee: dateConseillee_(iso), jour: j, debut: !prev, modifs: diff, sansChangement: !!prev && diff.length === 0 });
     prev = s; prevC = c;
@@ -627,7 +625,7 @@ function diagnostic_(c, att, reg, mes) {
 // ───────────────────────────── Écran d'accueil ─────────────────────────────
 function accueil_(force) {
   var plan = majPlan_(false), cal = paramsCalendrier_(), today = aujourdhui_();
-  if (force) { CacheService.getScriptCache().removeAll(CFG.SALLES.map(function (s) { return 'reg:' + s; }).concat(['calp2', 'tachesClimat', 'syncCal'], CFG.SALLES.map(function (s) { return 'rap:' + s; }))); cal = paramsCalendrier_(); }
+  if (force) { CacheService.getScriptCache().removeAll(CFG.SALLES.map(function (s) { return 'reg:' + s; }).concat(['calp3', 'tachesClimat', 'syncCal'], CFG.SALLES.map(function (s) { return 'rap:' + s; }))); cal = paramsCalendrier_(); }
   var reglages = reglagesActifs_(null), rappels = lireOnglet_('Rappels'), taches = tachesClimat_();
   var salles = CFG.SALLES.map(function (s) { return resumeSalle_(s, lireRegistre_(s, force), plan, cal, today, reglages, rappels, taches); });
   return { aujourdhui: today, plan: { version: plan.version, nom: plan.nom, lu: plan.lu, avertissement: plan.avertissement || null },
@@ -704,7 +702,15 @@ function suivi_(salle, r, plan, cal, regs, rappels, taches, today) {
   ch.forEach(function (e) {
     var c = cible_(r, e.semaine, plan);
     e.cible = c; e.attendu = attendu_(c, cal);
-    var rg = regsR.filter(function (x) { return x['Date effective'] >= e.conseillee; })[0];
+    // Un réglage ne confirme le changement que s'il bouge au moins une valeur concernée (ou s'il atteint la nouvelle consigne)
+    var avant = regs.filter(function (x) { return x['Salle'] === salle && x['Date effective'] < e.conseillee; }).pop();
+    var vAvant = regVal_(avant);
+    var rg = regsR.filter(function (x) {
+      if (x['Date effective'] < e.conseillee) return false;
+      var v = regVal_(x);
+      if (verifierReglage_(v, e.attendu).ok) return true;
+      return !vAvant || (e.modifs || []).some(function (m) { return m.k && v[m.k] !== null && v[m.k] !== vAvant[m.k]; });
+    })[0];
     var rp = (rappels || []).filter(function (x) { return x['Salle'] === salle && String(x['Round']) === String(r.round) && x['Semaine'] === e.semaine; })[0];
     var tc = e.conseillee <= today && (taches || []).filter(function (t) {
       var d = t.prevue || t.date;
@@ -754,6 +760,50 @@ function tachesClimat_() {
 function semaineDeTache_(titre) {
   var m = String(titre).match(/(Veg|Flo)\s*S?\s*(\d+)/i);
   return m ? (m[1].charAt(0).toUpperCase() + m[1].slice(1).toLowerCase() + ' ' + m[2]) : null;
+}
+
+// ───────────── Mise à jour quotidienne (déclencheur horaire) ─────────────
+/** À exécuter une fois depuis l'éditeur : installe la mise à jour automatique chaque matin vers 6 h. */
+function installerMiseAJourQuotidienne() {
+  ScriptApp.getProjectTriggers().forEach(function (t) { if (t.getHandlerFunction() === 'miseAJourQuotidienne') ScriptApp.deleteTrigger(t); });
+  ScriptApp.newTrigger('miseAJourQuotidienne').timeBased().everyDays(1).atHour(6).inTimezone(CFG.TZ).create();
+  Logger.log('Mise à jour quotidienne installée (vers 6 h).');
+}
+/** Relit les registres (FLO days, tableaux) puis met à jour la colonne idx des registres GACP et le calendrier. */
+function miseAJourQuotidienne() {
+  CacheService.getScriptCache().removeAll(CFG.SALLES.map(function (s) { return 'reg:' + s; }).concat(['calp3', 'tachesClimat', 'syncCal']));
+  var r = syncCalendrier_(null, true);
+  journal_('mise à jour quotidienne', 'calendrier', '', JSON.stringify(r).slice(0, 2000));
+}
+
+/**
+ * Colonne idx du registre GACP alignée sur l'app : la semaine de consigne change le jour conseillé
+ * (samedi → vendredi, dimanche → lundi, férié → jour ouvrable). Les jours passés ne sont jamais réécrits.
+ * Remplace la formule ARRAYFORMULA par des valeurs (recalculées à chaque mise à jour, donc après tout changement de FLO days).
+ */
+function ecrireIdx_(salle, r) {
+  if (!r.gacp) return 0;
+  var ctx = ctxRound_(salle, r.onglet);
+  var cIdx = -1; ctx.H.forEach(function (h, i) { if (/^idx$/i.test(h)) cIdx = i; });
+  if (cIdx < 0 || ctx.cDay < 0) return 0;
+  var today = aujourdhui_(), n0 = 6, n1 = ctx.v.length;
+  var rg = ctx.sh.getRange(n0 + 1, cIdx + 1, n1 - n0, 1);
+  var aForm = !!ctx.sh.getRange(n0 + 1, cIdx + 1).getFormula();
+  var cur = rg.getValues(), out = [], chg = 0;
+  for (var i = n0; i < n1; i++) {
+    var d = num_(ctx.v[i][ctx.cDay]), old = cur[i - n0][0], val = old;
+    if (d) {
+      var iso = plusJours_(r.start, d - 1);
+      if (iso >= today || old === '' || old === null) {
+        var sc = semaineConsigne_(r, iso);
+        val = sc ? SEMAINES.indexOf(sc.label) + 1 : '';
+      }
+    }
+    if (String(val) !== String(old)) chg++;
+    out.push([val]);
+  }
+  if (chg || aForm) rg.setValues(out);
+  return chg;
 }
 
 var fr_ = function (n) { return n === null || n === undefined ? '?' : String(n).replace('.', ','); };
@@ -881,6 +931,7 @@ function syncCalendrier_(salles, force, simuler) {
           set(l, { 'Statut': 'annulée', 'Motif': prevu ? 'doublon (app Climat)' : 'semaine retirée du round par l\'app Climat (récolte ' + r.recolte + ')' });
           jr.push([salle, t, 'annulée']);
         });
+        if (!simuler && r.gacp) { try { var ni = ecrireIdx_(salle, r); if (ni) jr.push([salle, r.onglet, 'idx : ' + ni + ' jour(s) réalignés']); } catch (e) { jr.push([salle, r.onglet, 'idx : ' + e.message]); } }
         bilan.push(salle + ' · ' + r.onglet + ' : ' + att.filter(function (a) { return !a.e.remplace; }).length + ' changement(s)');
       });
     });
@@ -917,6 +968,18 @@ function salle_(salle, ongletVoulu, force) {
     r = reg.rounds.filter(function (x) { return x.start <= today; }).pop() || reg.rounds[reg.rounds.length - 1];
   }
   res.ongletAffiche = r ? r.onglet : null;
+  // Nouveau round GACP : cibles ajustées dans l'app au round précédent (registre sans tableau), à reporter au besoin
+  if (r && r.gacp) {
+    var prec = reg.rounds.filter(function (x) { return x !== r && !x.table && x.surcharge && x.start < r.start; }).pop();
+    if (prec) {
+      var rep = {};
+      Object.keys(prec.surcharge).forEach(function (s) {
+        var t = r.table && r.table[s]; if (!t) return;
+        Object.keys(prec.surcharge[s]).forEach(function (k) { if (t[k] !== prec.surcharge[s][k]) (rep[s] = rep[s] || {})[k] = prec.surcharge[s][k]; });
+      });
+      if (Object.keys(rep).length) res.reprise = { onglet: prec.onglet, semaines: rep };
+    }
+  }
   res.editable = !!r;
   res.gacp = !!(r && r.gacp);
   if (r) {

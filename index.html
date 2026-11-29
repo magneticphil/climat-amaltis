@@ -307,7 +307,7 @@ function bannieres(s) {
   if (s.erreur) h += `<div class="banner bad">Registre illisible : ${esc(s.erreur)}</div>`;
   if (s.rappel) {
     const e = s.rappel, mods = (e.modifs || []).filter(m => m.de != null || m.a != null).map(m => m.champ + ' ' + f1(m.de) + ' → ' + f1(m.a)).join(' · ');
-    h += `<div class="banner bad"><b>${e.rattrapage ? 'Rattrapage de descente' : 'Changement de consigne'} — ${esc(e.semaine)}</b>${e.retard > 0 ? ' · à faire depuis le ' + fC(e.conseillee) : ' · aujourd\'hui'}${mods ? '<br>' + esc(mods) : ''}
+    h += `<div class="banner bad"><b>${e.rattrapage ? 'Rattrapage de descente' : 'Changement de consigne'} — ${esc(e.semaine)}</b>${e.retard > 0 ? ' · à faire depuis le ' + fC(e.conseillee) : ' · aujourd\'hui'}${mods ? '<br>' + esc(mods) : ''}${e.rattrapage ? '' : '<br><span style="font-size:.8rem">Confirmé dès qu\'un réglage change une des valeurs concernées (ou atteint la nouvelle cible).</span>'}
       ${S.tab === 'reglage' ? `<div class="btns" style="margin-top:8px"><button class="btn small" id="b_rap_app">Appliquer la nouvelle consigne</button>${e.rattrapage ? '' : '<button class="btn small" id="b_rap_ok">Déjà réglé au panneau</button>'}</div>` : ''}</div>`;
   } else if (s.prochain) {
     h += `<div class="banner info">Prochain changement : <b>${esc(s.prochain.semaine)}</b> le ${fD(s.prochain.conseillee)}</div>`;
@@ -348,7 +348,7 @@ function vueReglage() {
   let h = situation(s) + bannieres(s) + blocAdopter(s);
   if (!s.cible) { $('vue').innerHTML = h + '<div class="panel"><div class="empty">Aucune cible aujourd\'hui pour cette salle.</div></div>'; return; }
   const viaPlan = s.plan && s.attendu && ORDRE.some(k => prop[k] !== s.attendu[k]);
-  h += `<div class="panel"><div class="sit"><span class="label">Réglage du panneau</span><span class="label">${viaPlan ? 'proposé : plan de rattrapage' : 'proposé : cible, T jour ' + f1(S.acc.offsets.jour) + ' °C'}</span></div><div class="gauges">`;
+  h += `<div class="panel"><div class="sit"><span class="label">Réglage du panneau</span><span class="label">${viaPlan ? 'proposé : plan de rattrapage' : 'proposé : cible de la semaine'}</span></div><div class="gauges">`;
   ORDRE.forEach(k => { h += `<div class="g" id="g_${k}">${carte(s, k)}</div>`; });
   h += `</div>
     <div class="btns"><button class="btn small" id="b_cible">Appliquer la cible</button><button class="btn small" id="b_prec" ${last ? '' : 'disabled'}>Reprendre le dernier réglage</button></div>
@@ -387,7 +387,7 @@ function ecartsCible(s, val) {
 function blocAdopter(s) {
   const A = S.adopt; if (!A || A.salle !== s.salle || !Object.keys(A.vals).length) return '';
   const c = s.cible || {}, l = Object.keys(A.vals).map(k => CH[k].nom + ' ' + f1(c[k]) + ' → ' + f1(A.vals[k])).join(' · ');
-  return `<div class="banner info"><b>Mettre la cible de ${esc(A.semaine)} à jour ?</b><br>Votre réglage diffère de la cible : ${esc(l)}${A.vals.tj != null || A.vals.tn != null ? ' (T cible = T panneau − décalage thermostat)' : ''}.
+  return `<div class="banner info"><b>Mettre la cible de ${esc(A.semaine)} à jour ?</b><br>Votre réglage diffère de la cible : ${esc(l)}.
     <div class="btns" style="margin-top:8px"><button class="btn small" id="b_ad1">${esc(A.semaine)} seulement</button><button class="btn small" id="b_ad2">${esc(A.semaine)} et suivantes</button><button class="btn small" id="b_ad0">Non</button></div></div>`;
 }
 async function adopter(s, suite) {
@@ -467,6 +467,11 @@ async function vueCibles() {
   let h = situation(s);
   if (!d.editable) h += `<div class="banner info">Salle des mères : cible Veg 1 du Plan VPD, en lecture seule.</div>`;
   else if (!d.gacp) h += `<div class="banner info">Registre sans tableau de consignes : cibles du Plan VPD ${esc(S.acc.plan.version)}, ajustables ici. Les ajustements sont gardés dans l'app (onglet « Cibles ajustées ») et dictent le calendrier.</div>`;
+  if (d.reprise && !load('clim_reprise_' + S.salle + '_' + d.ongletAffiche)) {
+    const l = Object.keys(d.reprise.semaines).map(w => w + ' : ' + Object.keys(d.reprise.semaines[w]).map(k => CH[k].nom + ' ' + f1(d.reprise.semaines[w][k])).join(', ')).join(' · ');
+    h += `<div class="banner info"><b>Cibles ajustées au ${esc(d.reprise.onglet)}</b> (gardées dans l'app) : ${esc(l)}.<br>Les reporter dans le tableau du registre ${esc(d.ongletAffiche)} ?
+      <div class="btns" style="margin-top:8px"><button class="btn small" id="rp_ok">Reporter au registre</button><button class="btn small" id="rp_non">Non, garder le tableau</button></div></div>`;
+  }
   h += `<div class="panel"><div class="sit"><span class="label">Cibles par semaine${d.ongletAffiche ? ' — ' + esc(d.ongletAffiche) : ''}</span><span class="label">${d.editable ? 'touchez une semaine' : ''}</span></div>
     <div style="overflow-x:auto"><table class="wk"><thead><tr><th>Sem.</th><th>T j</th><th>HR j</th><th>T n</th><th>HR n</th><th>CO₂</th><th>VPD</th></tr></thead><tbody>`;
   L.forEach(w => {
@@ -480,6 +485,14 @@ async function vueCibles() {
   $('vue').innerHTML = h;
   if (d.editable) $('vue').querySelectorAll('tr[data-s]').forEach(tr => tr.onclick = () => { S.sel = tr.dataset.s; S.ed = null; S.portee = 'une'; vueCibles().then(() => { const e = $('ed'); if (e) e.scrollIntoView({ behavior: 'smooth', block: 'start' }); }); });
   if (S.sel && d.editable) brancherEditeur(L);
+  if ($('rp_non')) $('rp_non').onclick = () => { store('clim_reprise_' + S.salle + '_' + d.ongletAffiche, 1); vueCibles(); };
+  if ($('rp_ok')) $('rp_ok').onclick = async () => {
+    $('rp_ok').disabled = true; let n = 0;
+    try {
+      for (const w of Object.keys(d.reprise.semaines)) { const r = await api('cible', { salle: S.salle, onglet: d.ongletAffiche, semaines: [w], valeurs: d.reprise.semaines[w], motif: 'repris des cibles ajustées au ' + d.reprise.onglet }); n += r.modifs.length; }
+      store('clim_reprise_' + S.salle + '_' + d.ongletAffiche, 1); toast(n + ' valeur(s) reportée(s) au registre'); S.det[S.salle] = null; await charger();
+    } catch (e) { toast(e.message); $('rp_ok').disabled = false; }
+  };
 }
 function editeur(w, L) {
   if (!w) return '';
@@ -511,7 +524,7 @@ function majEditeur() {
   if (vpd != null && c.vpdMin != null && (vpd < c.vpdMin - 0.005 || vpd > c.vpdMax + 0.005)) al.push('VPD jour ' + f2(vpd) + ' kPa hors de la bande ' + f2(c.vpdMin) + '–' + f2(c.vpdMax));
   if (e.hrn != null && c.hrnMax != null && e.hrn > c.hrnMax) al.push('HR nuit ' + f1(e.hrn) + ' % au-dessus du plafond ' + f1(c.hrnMax) + ' %');
   if (e.tn != null && e.tj != null && e.tn > e.tj) al.push('nuit plus chaude que le jour');
-  const sum = $('ed_sum'); if (sum) sum.innerHTML = `<div class="muted" style="font-size:.82rem">VPD feuille jour prévu : <b>${f2(vpd)}</b> kPa · DIF ${f1(e.tj - e.tn)} °C · au thermostat : jour ${f1(e.tj + S.acc.offsets.jour)} °C, nuit ${f1(e.tn + S.acc.offsets.nuit)} °C</div>${al.length ? `<div class="banner warn" style="margin-top:8px">${esc(al.join(' · '))}</div>` : ''}`;
+  const sum = $('ed_sum'); if (sum) sum.innerHTML = `<div class="muted" style="font-size:.82rem">VPD feuille jour prévu : <b>${f2(vpd)}</b> kPa · DIF ${f1(e.tj - e.tn)} °C</div>${al.length ? `<div class="banner warn" style="margin-top:8px">${esc(al.join(' · '))}</div>` : ''}`;
 }
 function brancherEditeur(L) {
   majEditeur();
