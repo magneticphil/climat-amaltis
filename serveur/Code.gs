@@ -473,7 +473,7 @@ function lireRegistre_(salle, force) {
 function lireRound_(t, tz) {
   var sh = t.sh, nom = sh.getName().trim();
   var r = { onglet: nom, round: (nom.match(/(\d+)/) || [, nom])[1], start: t.start, veg: t.veg, flo: t.flo,
-    fin: plusJours_(t.start, t.veg + t.flo - 1), recolte: plusJours_(t.start, t.veg + t.flo), table: null, mesures: {}, gacp: false };
+    fin: plusJours_(t.start, t.veg + t.flo - 1), recolte: plusJours_(t.start, t.veg + t.flo - 1), table: null, mesures: {}, gacp: false };
   var lastRow = Math.max(7, sh.getLastRow()), lastCol = Math.max(10, sh.getLastColumn());
   var v = sh.getRange(1, 1, Math.min(lastRow, 200), lastCol).getValues();
   // Tableau de consignes par semaine (format GACP) : en-tête « Semaine » ligne 5, colonnes ≥ U
@@ -1521,7 +1521,7 @@ function resumeModifs_(modifs) {
 // ───────────── Assistant de descente (récolte avancée ou reportée) ─────────────
 function cloneRound_(r, flo) {
   var o = JSON.parse(JSON.stringify(r));
-  o.flo = flo; o.fin = plusJours_(r.start, r.veg + flo - 1); o.recolte = plusJours_(r.start, r.veg + flo);
+  o.flo = flo; o.fin = plusJours_(r.start, r.veg + flo - 1); o.recolte = plusJours_(r.start, r.veg + flo - 1);
   return o;
 }
 

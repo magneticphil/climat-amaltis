@@ -559,7 +559,7 @@ function vueDescente() {
   if (!s.round || (s.situation && (s.situation.vide || s.situation.continu))) { $('vue').innerHTML = h + '<div class="panel"><div class="empty">Pas de round en cours pour cette salle.</div></div>'; return; }
   const r = s.round;
   if (!S.desc || S.desc.salle !== s.salle) S.desc = { salle: s.salle, flo: r.flo, maxT: 1, maxHR: 3, ap: null };
-  const D = S.desc, recolte = plusJ(r.start, r.veg + D.flo), delta = D.flo - r.flo;
+  const D = S.desc, recolte = plusJ(r.start, r.veg + D.flo - 1), delta = D.flo - r.flo;
   if (s.plan) h += bannieres({ plan: s.plan, planProchaine: s.planProchaine });
   h += `<div class="panel"><span class="label">Date de récolte</span>
     <div class="big"><div><b>${fD(recolte)}</b><div class="muted" style="font-size:.85rem">FLO ${D.flo} j${delta ? ' · <span style="color:var(--warn);font-weight:600">' + (delta < 0 ? delta + ' j, plus tôt' : '+' + delta + ' j, plus tard') + '</span>' : ' · date actuelle du registre'}</div></div>
