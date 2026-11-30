@@ -855,6 +855,10 @@ function rechauffer() {
   var c = CacheService.getScriptCache(); c.remove('tachesClimat');
   try { tachesClimat_(); } catch (e) {}
   invaliderVues_();
+  // Pré-calcul des écrans (accueil et salles) : l'app s'ouvre en ~1 s
+  var d = aujourdhui_();
+  try { enCache_('acc:' + d, 3600, true, function () { return accueil_(false); }); } catch (e) {}
+  CFG.SALLES.forEach(function (s) { try { enCache_('sal:' + s + '::' + d, 3600, true, function () { return salle_(s, '', false); }); } catch (e) {} });
 }
 /** Relit les registres (FLO days, tableaux) puis met à jour la colonne idx des registres GACP et le calendrier. */
 function miseAJourQuotidienne() {
