@@ -451,7 +451,7 @@ function lireRegistre_(salle, force) {
   if (!force) { var hit = c.get(k); if (hit) return JSON.parse(hit); }
   var id = paramsCalendrier_().registres[salle];
   var out = { salle: salle, fichierId: id, rounds: [], erreur: null };
-  if (salle === CFG.SALLE_MERES) { out.continu = true; c.put(k, JSON.stringify(out), CFG.CACHE_S); return out; }
+  if (salle === CFG.SALLE_MERES) { out.continu = true; try { out.mesuresContinu = lireMesuresInkbird_(salle); } catch (e) {} c.put(k, JSON.stringify(out), CFG.CACHE_S); return out; }
   try {
     var book = SpreadsheetApp.openById(id);
     var tz = book.getSpreadsheetTimeZone();
@@ -461,6 +461,13 @@ function lireRegistre_(salle, force) {
     }).filter(function (t) { return t.start && t.veg !== null && t.flo !== null; });
     tabs.sort(function (a, b) { return a.start < b.start ? -1 : 1; });
     tabs.slice(-2).forEach(function (t) { out.rounds.push(lireRound_(t, tz)); });
+    // Registre sans colonnes Inkbird (salles 2, 5, 7) : moyennes jour/nuit tenues par l'analyse dans l'onglet « Mesures Inkbird »
+    var sansMes = out.rounds.filter(function (r) { return !Object.keys(r.mesures || {}).length; });
+    if (sansMes.length) {
+      var mi = lireMesuresInkbird_(salle);
+      sansMes.forEach(function (r) { Object.keys(mi).forEach(function (d) { if (d >= r.start && d <= r.fin) r.mesures[d] = mi[d]; }); });
+      if (!out.rounds.length && Object.keys(mi).length) out.mesuresContinu = mi;
+    }
     if (out.rounds.some(function (r) { return !r.table; })) {
       var sur = lireSurcharges_(salle);
       out.rounds.forEach(function (r) { if (!r.table) r.surcharge = sur[r.onglet] || null; });
@@ -504,6 +511,22 @@ function lireRound_(t, tz) {
     }
   }
   return r;
+}
+
+var MESINK_HEAD = ['Date', 'Salle', 'T jour (°C)', 'HR jour (%)', 'T nuit (°C)', 'HR nuit (%)', 'Écrit le'];
+/** Moyennes Inkbird par jour pour une salle (onglet « Mesures Inkbird », écrit par l'analyse) : { 'AAAA-MM-JJ': {tj, hrj, tn, hrn} }. */
+function lireMesuresInkbird_(salle) {
+  var out = {}, sh = ss_().getSheetByName('Mesures Inkbird');
+  if (!sh || sh.getLastRow() < 2) return out;
+  sh.getRange(2, 1, sh.getLastRow() - 1, 6).getValues().forEach(function (r) {
+    if (String(r[1]).trim() !== salle) return;
+    var d = dateCellule_(r[0]) || String(r[0]).slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(d)) return;
+    var m = { tj: num_(r[2]), hrj: num_(r[3]), tn: num_(r[4]), hrn: num_(r[5]) };
+    var o = out[d] || (out[d] = { tj: null, hrj: null, tn: null, hrn: null });
+    Object.keys(m).forEach(function (k) { if (m[k] !== null) o[k] = m[k]; });
+  });
+  return out;
 }
 
 var SURCH_HEAD = ['ID', 'Horodatage', 'Salle', 'Round', 'Onglet', 'Semaine', 'Champ', 'Valeur', 'Ancienne valeur', 'Motif', 'Par'];
@@ -708,11 +731,12 @@ function resumeSalle_(salle, reg, plan, cal, today, reglagesTous, rappels, tache
   }
   o.propose = o.propose || o.attendu || null;
   // Dernière mesure Inkbird au registre
-  if (r) {
+  var srcMes = r ? r.mesures : (reg.mesuresContinu || null);
+  if (srcMes) {
     // Dernière valeur connue de CHAQUE grandeur : la nuit d'hier compte même si celle d'aujourd'hui manque
-    var jours = Object.keys(r.mesures).sort(), m = {}, dates = {};
+    var jours = Object.keys(srcMes).sort(), m = {}, dates = {};
     ['tj', 'hrj', 'tn', 'hrn', 'co2'].forEach(function (k) {
-      for (var q = jours.length - 1; q >= 0; q--) { var v = r.mesures[jours[q]][k]; if (v !== null && v !== undefined) { m[k] = v; dates[k] = jours[q]; break; } }
+      for (var q = jours.length - 1; q >= 0; q--) { var v = srcMes[jours[q]][k]; if (v !== null && v !== undefined) { m[k] = v; dates[k] = jours[q]; break; } }
     });
     if (Object.keys(m).length) o.derniereMesure = { date: dates.tj || dates.tn || jours[jours.length - 1], m: m, dates: dates };
   }
