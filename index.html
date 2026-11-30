@@ -372,7 +372,7 @@ function vueReglage() {
   if ($('b_rap_app')) $('b_rap_app').onclick = () => { S.draft = Object.assign({}, prop); ORDRE.forEach(k => majCarte(s, k)); verifier(s); toast('Nouvelle consigne appliquée aux cadrans : vérifiez, puis enregistrez.'); };
   if ($('b_rap_ok')) $('b_rap_ok').onclick = async () => {
     if (!confirm('Confirmer que ' + s.rappel.semaine + ' est déjà réglée au panneau, sans nouvelle saisie ?')) return;
-    try { await api('rappel', { salle: s.salle, round: s.rappel.round, semaine: s.rappel.semaine, date: s.rappel.conseillee, action: 'fait', note: 'déjà réglé (app Climat)' }); toast('Changement confirmé · calendrier à jour'); await charger(); }
+    try { await api('rappel', { salle: s.salle, round: s.rappel.round, semaine: s.rappel.semaine, date: s.rappel.conseillee, action: 'fait', note: 'déjà réglé (app Climat)' }); toast('Changement confirmé'); api('sync', { salle: s.salle, force: true }, true).catch(() => {}); await charger(); }
     catch (e) { toast(e.message); }
   };
   if ($('b_ad1')) $('b_ad1').onclick = () => adopter(s, false);
@@ -399,7 +399,7 @@ async function adopter(s, suite) {
   const p = { salle: s.salle, semaines: sem, motif: 'cible alignée sur le réglage du panneau', valeurs: {} };
   if (suite) { p.mode = 'decaler'; Object.keys(A.vals).forEach(k => p.valeurs[k] = r1(A.vals[k] - c[k])); }
   else Object.keys(A.vals).forEach(k => p.valeurs[k] = A.vals[k]);
-  try { const r = await api('cible', p); S.adopt = null; S.det[s.salle] = null; toast(r.modifs.length + ' cible(s) mise(s) à jour' + (r.dansApp ? ' (gardées dans l\'app)' : ' au registre') + ' · calendrier à jour'); await charger(); }
+  try { const r = await api('cible', p); S.adopt = null; S.det[s.salle] = null; toast(r.modifs.length + ' cible(s) mise(s) à jour' + (r.dansApp ? ' (gardées dans l\'app)' : ' au registre')); api('sync', { salle: s.salle, force: true }, true).catch(() => {}); await charger(); }
   catch (e) { toast(e.message); }
 }
 function carte(s, k) {
@@ -444,18 +444,22 @@ async function enregistrer(s) {
   const p = Object.assign({ salle: s.salle, date: ($('r_date') && $('r_date').value) || today(), heure: ($('r_heure') && $('r_heure').value) || hNow(),
     note: ($('r_note') && $('r_note').value.trim()) || '' }, S.draft);
   $('b_ok').disabled = true;
+  // Affichage immédiat : le réglage devient « ce qui est au panneau » avant même la réponse du serveur
+  const avant = s.dernierReglage;
+  s.dernierReglage = { date: p.date, heure: p.heure, semaine: s.situation.semaine, val: Object.assign({}, S.draft) };
+  toast('Enregistrement…');
   try {
-    const r = await api('reglage', p);
+    const r = await api('reglage', p, true);
     const reg = r.registre && r.registre.ok ? 'inscrit au registre (' + r.registre.onglet + ')' : 'gardé dans l\'app' + (r.registre && r.registre.motif ? ' — ' + r.registre.motif : '');
-    const cal = r.calendrier && !r.calendrier.erreur ? ' · calendrier à jour' : r.calendrier && r.calendrier.erreur ? ' · calendrier : ' + r.calendrier.erreur : '';
-    toast('Réglage enregistré · ' + reg + cal);
+    toast('Réglage enregistré · ' + reg);
+    api('sync', { salle: s.salle, force: true }, true).catch(() => {}); // calendrier en arrière-plan
     // Le réglage enregistré devient immédiatement « ce qui est au panneau » (les cadrans ne bougent pas)
     s.dernierReglage = r.reglage; S.draft = Object.assign({}, r.reglage.val);
     const ec = p.date === today() ? ecartsCible(s, r.reglage.val) : {};
     S.adopt = Object.keys(ec).length ? { salle: s.salle, semaine: s.situation.semaine, vals: ec } : null;
     S.det[s.salle] = null; $('b_ok').disabled = false; vueReglage(); charger().catch(() => {});
   } catch (e) {
-    if (e.serveur) { toast(e.message); $('b_ok').disabled = false; return; }
+    if (e.serveur) { s.dernierReglage = avant; toast(e.message); $('b_ok').disabled = false; vueReglage(); return; }
     enFile('reglage', p); toast('Pas de réseau : réglage gardé, envoi automatique au retour du réseau.'); $('b_ok').disabled = false;
   }
 }
@@ -546,7 +550,8 @@ function brancherEditeur(L) {
     $('c_ok').disabled = true;
     try {
       const r = await api('cible', p);
-      toast(r.modifs.length + ' valeur(s) ' + (r.dansApp ? 'enregistrée(s) dans l\'app' : 'écrite(s) au registre') + (r.figes ? ' · jours passés figés' : '') + ' · calendrier à jour');
+      toast(r.modifs.length + ' valeur(s) ' + (r.dansApp ? 'enregistrée(s) dans l\'app' : 'écrite(s) au registre') + (r.figes ? ' · jours passés figés' : ''));
+      api('sync', { salle: S.salle, force: true }, true).catch(() => {});
       S.sel = null; S.ed = null; S.det[S.salle] = null; await charger();
     } catch (e) { toast(e.message); $('c_ok').disabled = false; }
   };

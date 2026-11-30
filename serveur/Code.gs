@@ -121,8 +121,8 @@ function doPost(e) {
     var a = req.action, p = req.p || {};
     var actions = {
       ping: function () { return { ok: true }; },
-      accueil: function () { return accueil_(p.force); },
-      salle: function () { return salle_(p.salle, p.round, p.force); },
+      accueil: function () { return enCache_('acc:' + aujourdhui_(), 90, !!p.force, function () { return accueil_(p.force); }); },
+      salle: function () { return enCache_('sal:' + p.salle + ':' + (p.round || '') + ':' + aujourdhui_(), 600, !!p.force, function () { return salle_(p.salle, p.round, p.force); }); },
       reglage: function () { return enregistrerReglage_(p); },
       ir: function () { return enregistrerIR_(p); },
       transition: function () { return enregistrerTransition_(p); },
@@ -143,13 +143,29 @@ function doPost(e) {
       sync: function () { try { if (!p.simuler && !CacheService.getScriptCache().get('syncCal')) reporterPlanEnAttente_(); } catch (e) {} return { calendrier: syncCalendrier_(p.salle ? [p.salle] : null, !!p.force, !!p.simuler) }; }
     };
     if (!actions[a]) return json_({ ok: false, erreur: 'Action inconnue : ' + a });
+    var ecrit = ['reglage', 'ir', 'transition', 'observation', 'annuler', 'rappel', 'cible', 'descente', 'reporterPlan'].indexOf(a) >= 0;
     var out = actions[a]();
+    if (ecrit) invaliderVues_(p.salle);
     out.ok = true;
     return json_(out);
   } catch (err) {
     journal_('erreur', req && req.action, '', String(err && err.stack || err).slice(0, 500));
     return json_({ ok: false, erreur: String(err && err.message || err) });
   }
+}
+
+/** Réponse mise en cache (accueil, écran d'une salle) : l'app s'ouvre en ~1 s ; effacée à chaque écriture. */
+function enCache_(k, sec, force, f) {
+  var c = CacheService.getScriptCache();
+  if (!force) { var h = c.get(k); if (h) return JSON.parse(h); }
+  var out = f();
+  try { var j = JSON.stringify(out); if (j.length < 95000) c.put(k, j, sec); } catch (e) {}
+  return out;
+}
+function invaliderVues_(salle) {
+  var d = aujourdhui_(), ks = ['acc:' + d];
+  CFG.SALLES.forEach(function (s) { ks.push('sal:' + s + '::' + d); });
+  CacheService.getScriptCache().removeAll(ks);
 }
 
 function verifierCode_(code, props) {
@@ -838,6 +854,7 @@ function rechauffer() {
   CFG.SALLES.forEach(function (s) { try { lireRegistre_(s, true); } catch (e) {} });
   var c = CacheService.getScriptCache(); c.remove('tachesClimat');
   try { tachesClimat_(); } catch (e) {}
+  invaliderVues_();
 }
 /** Relit les registres (FLO days, tableaux) puis met à jour la colonne idx des registres GACP et le calendrier. */
 function miseAJourQuotidienne() {
@@ -954,8 +971,9 @@ function detailsTache_(e, cal) {
 function syncCalendrier_(salles, force, simuler) {
   var cache = CacheService.getScriptCache();
   if (!force && !simuler && cache.get('syncCal')) return { saute: true };
-  var lock = LockService.getScriptLock();
-  if (!lock.tryLock(25000)) return { occupe: true };
+  // Verrou léger (cache) : ne bloque pas les enregistrements, qui utilisent le verrou du script
+  if (!simuler && cache.get('syncEnCours')) return { occupe: true };
+  if (!simuler) cache.put('syncEnCours', '1', 120);
   try {
     if (!simuler) cache.put('syncCal', '1', 900);
     var plan = majPlan_(false), cal = paramsCalendrier_(), today = aujourdhui_(), now = maintenant_();
@@ -1073,8 +1091,9 @@ function syncCalendrier_(salles, force, simuler) {
       journal_('calendrier', 'Tâches', '', jr.map(function (x) { return x.join(' · '); }).join(' ; ').slice(0, 4000));
     }
     cache.remove('tachesClimat');
+    if (Object.keys(modifiees).length || nouvelles.length) invaliderVues_();
     return { modifiees: Object.keys(modifiees).length, creees: nouvelles.length, actions: jr, bilan: bilan };
-  } finally { lock.releaseLock(); }
+  } finally { if (!simuler) cache.remove('syncEnCours'); }
 }
 
 // ───────────────────────────── Écran d'une salle ─────────────────────────────
@@ -1208,9 +1227,8 @@ function enregistrerReglage_(p) {
   var registre = null;
   try { registre = ecrireRegleRegistre_(p.salle, iso, val, p.heure || heure_()); } catch (e) { registre = { ok: false, motif: String(e.message || e) }; }
   CacheService.getScriptCache().remove('reg:' + p.salle);
-  var calendrier = null;
-  try { calendrier = syncCalendrier_([p.salle], true); } catch (e) { calendrier = { erreur: String(e.message || e) }; }
-  return { id: id, conformite: verif, registre: registre, calendrier: calendrier, semaine: semaine,
+  CacheService.getScriptCache().remove('syncCal'); // le calendrier est mis à jour juste après, en arrière-plan (action sync)
+  return { id: id, conformite: verif, registre: registre, calendrier: { differe: true }, semaine: semaine,
     reglage: { id: id, date: iso, heure: p.heure || heure_(), semaine: semaine, round: x.sit.round, val: val } };
 }
 
@@ -1291,9 +1309,8 @@ function actionRappel_(p) {
   var id = id_();
   ss_().getSheetByName('Rappels').appendRow([id, maintenant_(), p.salle, p.round, p.semaine, p.date, p.action || 'ignoré', p.note || '']);
   journal_('rappel ' + (p.action || 'ignoré'), p.salle, id, p.semaine + ' · ' + (p.note || ''));
-  var calendrier = null;
-  try { calendrier = syncCalendrier_([p.salle], true); } catch (e) { calendrier = { erreur: String(e.message || e) }; }
-  return { id: id, calendrier: calendrier };
+  CacheService.getScriptCache().remove('syncCal');
+  return { id: id, calendrier: { differe: true } };
 }
 
 /** Moyenne des deltas IR par semaine (à reporter dans l'onglet « T feuille nuit » du plan). */
@@ -1505,7 +1522,7 @@ function modifierCible_(p) {
   } finally { lock.releaseLock(); apresCible_(p.salle); }
 }
 
-function apresCible_(salle) { try { syncCalendrier_([salle], true); } catch (e) { journal_('erreur', 'synchro calendrier', '', String(e.message || e)); } }
+function apresCible_(salle) { CacheService.getScriptCache().remove('syncCal'); } // calendrier mis à jour en arrière-plan (action sync)
 
 /** Registre sans tableau (ancien format) : la cible ajustée est gardée dans l'app, onglet « Cibles ajustées ». */
 function modifierSurcharge_(p, ctx) {
