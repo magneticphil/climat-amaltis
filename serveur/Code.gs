@@ -780,7 +780,11 @@ function suivi_(salle, r, plan, cal, regs, rappels, taches, today) {
       if (x['Date effective'] < e.conseillee) return false;
       var v = regVal_(x);
       if (verifierReglage_(v, e.attendu).ok) return true;
-      return !vAvant || (e.modifs || []).some(function (m) { return m.k && v[m.k] !== null && v[m.k] !== vAvant[m.k]; });
+      var mods = (e.modifs || []).filter(function (m) { return m.k && v[m.k] !== null && v[m.k] !== undefined; });
+      // Confirmé si une valeur concernée a bougé, ou si toutes les valeurs concernées sont déjà à la nouvelle consigne
+      var bouge = mods.some(function (m) { return !vAvant || v[m.k] !== vAvant[m.k]; });
+      var deja = mods.length && mods.every(function (m) { var c = e.attendu ? e.attendu[m.k] : m.a; return c !== null && c !== undefined && Math.abs(v[m.k] - c) < 0.01; });
+      return !vAvant || bouge || deja;
     })[0];
     var rp = (rappels || []).filter(function (x) { return x['Salle'] === salle && String(x['Round']) === String(r.round) && x['Semaine'] === e.semaine; })[0];
     var tc = e.conseillee <= today && (taches || []).filter(function (t) {
