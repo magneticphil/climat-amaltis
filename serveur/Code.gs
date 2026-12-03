@@ -204,13 +204,20 @@ function dateCellule_(v, tz) {
 }
 
 /** Jour ouvrable conseillé : samedi → vendredi, dimanche → lundi (règle du calendrier). */
+/** Règle commune (calendrier v70) : samedi, dimanche ou férié → jour ouvrable PRÉCÉDENT (on avance, on ne recule jamais). */
 function dateConseillee_(iso) {
-  var j = jourSemaine_(iso), pas = j === 0 ? 1 : -1, d = iso;
-  if (j === 6 || j === 0) d = plusJours_(iso, pas);
-  // Jour férié (onglet « Fériés » du calendrier) : jour ouvrable précédent (ou suivant, pour un dimanche)
-  var fer = feries_();
-  for (var n = 0; n < 6 && (fer.indexOf(d) >= 0 || jourSemaine_(d) === 0 || jourSemaine_(d) === 6); n++) d = plusJours_(d, pas);
+  var fer = feries_(), d = iso;
+  for (var n = 0; n < 10 && (fer.indexOf(d) >= 0 || jourSemaine_(d) === 0 || jourSemaine_(d) === 6); n++) d = plusJours_(d, -1);
   return d;
+}
+/** Jours de FLO comptés jusqu'à la récolte du calendrier (dernier jour FLO du registre ramené au jour ouvrable précédent). */
+function floC_(r) { return r.floC || r.flo; }
+function fixerRecolte_(r) {
+  r.recolteRegistre = plusJours_(r.start, r.veg + r.flo - 1);
+  r.recolte = dateConseillee_(r.recolteRegistre);
+  r.floC = r.flo - ecartJours_(r.recolte, r.recolteRegistre);
+  r.fin = r.recolte;
+  return r;
 }
 var FERIES_ = null;
 function feries_() {
@@ -267,9 +274,9 @@ function semaineDuJour_(veg, flo, jour) {
 
 /** Début (réel et conseillé) de chaque semaine d'un round. */
 function debutsSemaines_(round) {
-  var out = [], prev = null, total = round.veg + round.flo;
+  var out = [], prev = null, total = round.veg + floC_(round);
   for (var j = 1; j <= total; j++) {
-    var s = semaineDuJour_(round.veg, round.flo, j).label;
+    var s = semaineDuJour_(round.veg, floC_(round), j).label;
     if (s === prev) continue;
     var iso = plusJours_(round.start, j - 1);
     out.push({ semaine: s, date: iso, conseillee: dateConseillee_(iso), jour: j });
@@ -284,7 +291,7 @@ function debutsSemaines_(round) {
  */
 function semaineConsigne_(round, iso) {
   var j = ecartJours_(round.start, iso) + 1;
-  var s = semaineDuJour_(round.veg, round.flo, j);
+  var s = semaineDuJour_(round.veg, floC_(round), j);
   if (!s) return null;
   var lab = null;
   debutsSemaines_(round).forEach(function (e) { if (e.conseillee <= iso) lab = e.semaine; });
@@ -497,6 +504,7 @@ function lireRound_(t, tz) {
   var sh = t.sh, nom = sh.getName().trim();
   var r = { onglet: nom, round: (nom.match(/(\d+)/) || [, nom])[1], start: t.start, veg: t.veg, flo: t.flo,
     fin: plusJours_(t.start, t.veg + t.flo - 1), recolte: plusJours_(t.start, t.veg + t.flo - 1), table: null, mesures: {}, gacp: false };
+  fixerRecolte_(r);
   var lastRow = Math.max(7, sh.getLastRow()), lastCol = Math.max(10, sh.getLastColumn());
   var v = sh.getRange(1, 1, Math.min(lastRow, 200), lastCol).getValues();
   // Tableau de consignes par semaine (format GACP) : en-tête « Semaine » ligne 5, colonnes ≥ U
@@ -606,9 +614,9 @@ function situation_(reg, iso, plan) {
 /** Changements de consigne d'un round (jours où la semaine du plan change). */
 function changements_(round, plan) {
   var out = [], prev = null, prevC = null;
-  var total = round.veg + round.flo;
+  var total = round.veg + floC_(round);
   for (var j = 1; j <= total; j++) {
-    var s = semaineDuJour_(round.veg, round.flo, j).label;
+    var s = semaineDuJour_(round.veg, floC_(round), j).label;
     if (s === prev) continue;
     var iso = plusJours_(round.start, j - 1);
     var c = cible_(round, s, plan);
@@ -707,7 +715,7 @@ function resumeSalle_(salle, reg, plan, cal, today, reglagesTous, rappels, tache
   var sit = situation_(reg, today, plan);
   o.situation = { round: sit.round, onglet: sit.onglet, phase: sit.phase, semaine: sit.semaine, jour: sit.jour, jourPhase: sit.jourPhase, vide: sit.vide, motif: sit.motif || null, continu: !!sit.continu };
   var r = sit.roundObj || null;
-  if (r) o.round = { onglet: r.onglet, start: r.start, veg: r.veg, flo: r.flo, recolte: r.recolte, floJ1: plusJours_(r.start, r.veg), gacp: r.gacp };
+  if (r) o.round = { onglet: r.onglet, start: r.start, veg: r.veg, flo: r.flo, recolteRegistre: r.recolteRegistre, recolte: r.recolte, floJ1: plusJours_(r.start, r.veg), gacp: r.gacp };
   var regs = reglagesTous.filter(function (x) { return x['Salle'] === salle; });
   var dernier = regs.length ? regs[regs.length - 1] : null;
   o.dernierReglage = dernier ? resumeReglage_(dernier) : null;
@@ -1570,7 +1578,7 @@ function resumeModifs_(modifs) {
 // ───────────── Assistant de descente (récolte avancée ou reportée) ─────────────
 function cloneRound_(r, flo) {
   var o = JSON.parse(JSON.stringify(r));
-  o.flo = flo; o.fin = plusJours_(r.start, r.veg + flo - 1); o.recolte = plusJours_(r.start, r.veg + flo - 1);
+  o.flo = flo; o.floC = null; fixerRecolte_(o);
   return o;
 }
 
