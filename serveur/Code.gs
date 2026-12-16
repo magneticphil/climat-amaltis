@@ -740,7 +740,7 @@ function resumeSalle_(salle, reg, plan, cal, today, reglagesTous, rappels, tache
       o.plan = pa;
       var step = pa.etapes.filter(function (e) { return e.date <= today; }).pop() || null;
       o.planProchaine = pa.etapes.filter(function (e) { return e.date > today; })[0] || null;
-      if (step) {
+      if (step && !step.rejoint) { // une étape « rejoint » = consigne normale : rien à imposer
         o.propose = step.val;
         var vd = regVal_(dernier), vr = verifierReglage_(vd, step.val);
         o.etatReglage = dernier ? (vr.ok ? 'conforme' : 'ecart') : 'aucun';
@@ -1224,7 +1224,7 @@ function enregistrerReglage_(p) {
   if ([val.tj, val.hrj, val.tn, val.hrn, val.co2, val.rampe].every(function (n) { return n === null; })) throw new Error('Aucune valeur saisie.');
   if (x.sit.round) { // un plan de rattrapage actif remplace la consigne attendue
     var pa = planActif_(p.salle, x.sit.round), st = pa && pa.etapes.filter(function (e) { return e.date <= iso; }).pop();
-    if (st) x.attendu = st.val;
+    if (st && !st.rejoint) x.attendu = st.val;
   }
   var verif = verifierReglage_(val, x.attendu);
   var semaine = p.semaine || (x.sit.vide ? '' : x.sit.semaine);
@@ -1631,9 +1631,11 @@ function descente_(p, appliquer) {
     ctx.sh.getRange('B3').setValue(flo);
     var txt = 'FLO ' + r.flo + '→' + flo + ' j (récolte ' + r.recolte + ' → ' + r2.recolte + ') ; descente ajustée, ' + etapes.length + ' étape(s) de réglage (app Climat)' + (p.motif ? ' — ' + p.motif : '');
     ajouterObservation_(ctx, today, txt);
-    var sh = tab_('Plans', ['ID', 'Horodatage', 'Salle', 'Round', 'Ancien FLO', 'Nouveau FLO', 'Récolte', 'Étapes (JSON)', 'Statut', 'Motif']);
     var id = id_();
-    sh.appendRow([id, maintenant_(), p.salle, r.round, r.flo, flo, r2.recolte, JSON.stringify(etapes), 'actif', p.motif || '']);
+    if (etapes.some(function (e) { return !e.rejoint; })) { // plan seulement s'il y a vraiment un rattrapage progressif
+      var sh = tab_('Plans', ['ID', 'Horodatage', 'Salle', 'Round', 'Ancien FLO', 'Nouveau FLO', 'Récolte', 'Étapes (JSON)', 'Statut', 'Motif']);
+      sh.appendRow([id, maintenant_(), p.salle, r.round, r.flo, flo, r2.recolte, JSON.stringify(etapes), 'actif', p.motif || '']);
+    } else out.sansPlan = true;
     journal_('descente', p.salle, id, txt + (figes ? ' · ' + figes + ' consigne(s) passée(s) figée(s)' : ''));
     var c = CacheService.getScriptCache(); c.remove('reg:' + p.salle); c.remove('tachesClimat');
     out.applique = true; out.id = id;
@@ -1650,6 +1652,7 @@ function planActif_(salle, round) {
     if (v[i][2] === salle && String(v[i][3]) === String(round) && v[i][8] === 'actif') {
       var et = []; try { et = JSON.parse(v[i][7]); } catch (e) {}
       if (!et.length || et[et.length - 1].date < plusJours_(aujourdhui_(), -3)) return null;
+      if (et.every(function (e) { return e.rejoint; })) return null; // aucun vrai rattrapage : la consigne normale suffit
       return { id: v[i][0], le: v[i][1] instanceof Date ? Utilities.formatDate(v[i][1], CFG.TZ, 'yyyy-MM-dd HH:mm') : String(v[i][1]), ancienFlo: v[i][4], flo: v[i][5], etapes: et };
     }
   }
