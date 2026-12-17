@@ -534,7 +534,50 @@ function lireRound_(t, tz) {
       if (m.tj !== null || m.tn !== null || m.hrj !== null || m.hrn !== null) r.mesures[plusJours_(t.start, d - 1)] = m;
     }
   }
+  // Foliaires inscrits au registre (colonne « Foliaire – produit ») : lecture seule, pour le marqueur 💧
+  r.foliaires = {};
+  var cFol = ci(/^Foliaire.*produit/i);
+  if (cDay >= 0 && cFol >= 0) {
+    for (var rf = 6; rf < v.length; rf++) {
+      var df = num_(v[rf][cDay]), tf = String(v[rf][cFol] || '').trim();
+      if (df && tf) r.foliaires[plusJours_(t.start, df - 1)] = etiquetteFoliaire_(tf);
+    }
+  }
   return r;
+}
+
+/** « Bioceres 48 g » → « Bioceres » (produit sans les doses). */
+function etiquetteFoliaire_(txt) {
+  var t = String(txt || '').replace(/^(Climat|Foliaire)\s*[—–:-]\s*/i, '').replace(/\s*\d+(?:[.,]\d+)?\s*(?:ml|g|l|kg|oz|grammes?|litres?)\b\.?/gi, '').replace(/\s{2,}/g, ' ').replace(/[\s,;·—–-]+$/, '').trim();
+  return (t || 'foliaire').slice(0, 40);
+}
+/** Tâches « Foliaire » cochées « fait » au calendrier : [{ salle, date, etiquette }] (lecture seule, cache 30 min). */
+function foliairesCalendrier_() {
+  var c = CacheService.getScriptCache(), hit = c.get('folCal');
+  if (hit) return JSON.parse(hit);
+  var out = [];
+  try {
+    var v = SpreadsheetApp.openById(CFG.CAL_ID).getSheetByName('Tâches').getDataRange().getValues(), h = v[0];
+    var I = function (n) { return h.indexOf(n); };
+    var iT = I('Type'), iS = I('Salle'), iD = I('Date'), iTi = I('Titre'), iSt = I('Statut'), iDe = I('Détails'), iF = I('Fait le');
+    for (var i = 1; i < v.length; i++) {
+      if (String(v[i][iT]).trim() !== 'Foliaire' || String(v[i][iSt]).trim() !== 'fait') continue;
+      var d = (iF >= 0 && v[i][iF] ? dateCellule_(v[i][iF]) : null) || dateCellule_(v[i][iD]);
+      if (!d) continue;
+      var tt = String(v[i][iTi] || '').trim();
+      if (/^foliaire$/i.test(tt.replace(/[^\wÀ-ÿ]/g, '')) && iDe >= 0) tt = String(v[i][iDe] || '').split('\n')[0];
+      out.push({ salle: String(v[i][iS]).trim(), date: d, etiquette: etiquetteFoliaire_(tt) });
+    }
+  } catch (e) {}
+  c.put('folCal', JSON.stringify(out), 1800);
+  return out;
+}
+/** Foliaires d'une salle { 'AAAA-MM-JJ': 'Bioceres' } : calendrier, puis registre (prioritaire). */
+function foliaires_(salle, r) {
+  var out = {};
+  foliairesCalendrier_().forEach(function (f) { if (f.salle === salle) out[f.date] = f.etiquette; });
+  if (r && r.foliaires) Object.keys(r.foliaires).forEach(function (d) { out[d] = r.foliaires[d]; });
+  return out;
 }
 
 var MESINK_HEAD = ['Date', 'Salle', 'T jour (°C)', 'HR jour (%)', 'T nuit (°C)', 'HR nuit (%)', 'Écrit le'];
@@ -677,8 +720,10 @@ function verifierReglage_(val, att) {
 }
 
 /** Diagnostic d'un jour : cible / réglé / mesuré. */
-function diagnostic_(c, att, reg, mes) {
+function diagnostic_(c, att, reg, mes, fol) {
   var d = { code: '', texte: '', details: [] };
+  if (fol) d.foliaire = fol;
+  var hr = []; // écarts d'HR : en fenêtre foliaire, « hausse attendue » plutôt qu'alerte
   if (!reg) { d.code = 'non-inscrit'; d.texte = 'Réglage non inscrit'; }
   else {
     var v = verifierReglage_(regVal_(reg), att);
@@ -688,13 +733,17 @@ function diagnostic_(c, att, reg, mes) {
     var T = CFG.TOL, e = [];
     if (mes.tj !== null && c.tj !== null && Math.abs(mes.tj - c.tj) > T.T) e.push('T jour ' + mes.tj + ' vs ' + c.tj);
     if (mes.tn !== null && c.tn !== null && Math.abs(mes.tn - c.tn) > T.T) e.push('T nuit ' + mes.tn + ' vs ' + c.tn);
-    if (mes.hrj !== null && c.hrj !== null && Math.abs(mes.hrj - c.hrj) > T.HR) e.push('HR jour ' + mes.hrj + ' vs ' + c.hrj);
-    if (mes.hrn !== null && c.hrnMax !== null && mes.hrn > c.hrnMax) e.push('HR nuit ' + mes.hrn + ' > max ' + c.hrnMax);
-    else if (mes.hrn !== null && c.hrn !== null && Math.abs(mes.hrn - c.hrn) > T.HR) e.push('HR nuit ' + mes.hrn + ' vs ' + c.hrn);
+    if (mes.hrj !== null && c.hrj !== null && Math.abs(mes.hrj - c.hrj) > T.HR) hr.push({ t: 'HR jour ' + mes.hrj + ' vs ' + c.hrj, haut: mes.hrj > c.hrj });
+    if (mes.hrn !== null && c.hrnMax !== null && mes.hrn > c.hrnMax) hr.push({ t: 'HR nuit ' + mes.hrn + ' > max ' + c.hrnMax, haut: true });
+    else if (mes.hrn !== null && c.hrn !== null && Math.abs(mes.hrn - c.hrn) > T.HR) hr.push({ t: 'HR nuit ' + mes.hrn + ' vs ' + c.hrn, haut: mes.hrn > c.hrn });
+    hr.forEach(function (x) {
+      if (fol && x.haut) (d.attendu = d.attendu || []).push(x.t + ' · hausse attendue (foliaire)');
+      else e.push(x.t);
+    });
     if (mes.tj !== null && mes.tn !== null && c.dif !== null && Math.abs((mes.tj - mes.tn) - c.dif) > T.DIF) e.push('DIF ' + arr1_(mes.tj - mes.tn) + ' vs ' + c.dif);
     if (!d.code) {
       if (e.length) { d.code = 'ne-suit-pas'; d.texte = 'La salle ne suit pas le réglage'; d.details = e; }
-      else { d.code = 'conforme'; d.texte = 'Conforme'; }
+      else { d.code = 'conforme'; d.texte = d.attendu ? 'Conforme · hausse d’HR attendue (foliaire)' : 'Conforme'; }
     } else if (e.length) d.mesure = e;
   } else if (!d.code) { d.code = 'sans-mesure'; d.texte = 'Réglage conforme · pas de mesure'; }
   return d;
@@ -703,7 +752,7 @@ function diagnostic_(c, att, reg, mes) {
 // ───────────────────────────── Écran d'accueil ─────────────────────────────
 function accueil_(force) {
   var plan = majPlan_(false), cal = paramsCalendrier_(), today = aujourdhui_();
-  if (force) { CacheService.getScriptCache().removeAll(CFG.SALLES.map(function (s) { return 'reg:' + s; }).concat(['calp3', 'tachesClimat', 'syncCal'], CFG.SALLES.map(function (s) { return 'rap:' + s; }))); cal = paramsCalendrier_(); }
+  if (force) { CacheService.getScriptCache().removeAll(CFG.SALLES.map(function (s) { return 'reg:' + s; }).concat(['calp3', 'tachesClimat', 'syncCal', 'folCal'], CFG.SALLES.map(function (s) { return 'rap:' + s; }))); cal = paramsCalendrier_(); }
   var reglages = reglagesActifs_(null), rappels = lireOnglet_('Rappels'), taches = tachesClimat_();
   var salles = CFG.SALLES.map(function (s) { return resumeSalle_(s, lireRegistre_(s, force), plan, cal, today, reglages, rappels, taches); });
   return { aujourdhui: today, plan: { version: plan.version, nom: plan.nom, lu: plan.lu, avertissement: plan.avertissement || null },
@@ -764,6 +813,10 @@ function resumeSalle_(salle, reg, plan, cal, today, reglagesTous, rappels, tache
     });
     if (Object.keys(m).length) o.derniereMesure = { date: dates.tj || dates.tn || jours[jours.length - 1], m: m, dates: dates };
   }
+  // Foliaires récents (jour + nuit qui suit, même date au registre) : marqueur 💧 sur les relevés
+  var fo = foliaires_(salle, r), lim = plusJours_(today, -60);
+  o.foliaires = {};
+  Object.keys(fo).forEach(function (d) { if (d >= lim && d <= today) o.foliaires[d] = fo[d]; });
   return o;
 }
 
@@ -864,7 +917,7 @@ function rechauffer() {
   try { majPlan_(false); } catch (e) {}
   try { reporterPlanEnAttente_(); } catch (e) {}
   CFG.SALLES.forEach(function (s) { try { lireRegistre_(s, true); } catch (e) {} });
-  var c = CacheService.getScriptCache(); c.remove('tachesClimat');
+  var c = CacheService.getScriptCache(); c.remove('tachesClimat'); c.remove('folCal');
   try { tachesClimat_(); } catch (e) {}
   invaliderVues_();
   // Pré-calcul des écrans (accueil et salles) : l'app s'ouvre en ~1 s
@@ -874,7 +927,7 @@ function rechauffer() {
 }
 /** Relit les registres (FLO days, tableaux) puis met à jour la colonne idx des registres GACP et le calendrier. */
 function miseAJourQuotidienne() {
-  CacheService.getScriptCache().removeAll(CFG.SALLES.map(function (s) { return 'reg:' + s; }).concat(['calp3', 'tachesClimat', 'syncCal', 'plan']));
+  CacheService.getScriptCache().removeAll(CFG.SALLES.map(function (s) { return 'reg:' + s; }).concat(['calp3', 'tachesClimat', 'syncCal', 'plan', 'folCal']));
   try { var rp = reporterPlanEnAttente_(); if (rp.length) journal_('report plan', 'registres', '', rp.join(' ; ')); } catch (e) { journal_('erreur', 'report plan', '', String(e.message || e)); }
   var r = syncCalendrier_(null, true);
   journal_('mise à jour quotidienne', 'calendrier', '', JSON.stringify(r).slice(0, 2000));
@@ -1155,13 +1208,14 @@ function salle_(salle, ongletVoulu, force) {
       return { semaine: e.semaine, date: e.date, conseillee: e.conseillee, modifs: e.modifs, confirme: e.fait, passe: e.passe, remplace: e.remplace || null };
     });
     // Comparaison jour par jour jusqu'à aujourd'hui
+    var fol = foliaires_(salle, r);
     var fin = r.fin < today ? r.fin : today, jours = [];
     for (var iso = r.start; iso <= fin; iso = plusJours_(iso, 1)) {
       var j = ecartJours_(r.start, iso) + 1, s = semaineConsigne_(r, iso);
       if (!s) break;
       var c = cible_(r, s.label, plan), att = attendu_(c, cal), rg = reglageA_(regs, iso), mes = r.mesures[iso] || null;
       jours.push({ date: iso, jour: j, semaine: s.label, cible: { tj: c.tj, hrj: c.hrj, tn: c.tn, hrn: c.hrn, co2: c.co2, hrnMax: c.hrnMax },
-        attendu: att, regle: regVal_(rg), mesure: mes, diag: diagnostic_(c, att, rg, mes) });
+        attendu: att, regle: regVal_(rg), mesure: mes, foliaire: fol[iso] || null, diag: diagnostic_(c, att, rg, mes, fol[iso] || null) });
     }
     res.comparaison = jours.reverse();
     var cpt = {}; jours.forEach(function (x) { cpt[x.diag.code] = (cpt[x.diag.code] || 0) + 1; });
